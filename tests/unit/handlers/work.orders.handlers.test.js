@@ -443,38 +443,6 @@ test("handlers: createWorkOrder Type 2 (move) miner entering miner.room applies 
     ...userMeta(),
     body: {
       type: 2,
-<<<<<<< HEAD
-      deviceType: "miner",
-      deviceModel: "M56",
-      deviceIdentifier: "MN-1",
-      info: {
-        location: "miner.room",
-        container: "group-5",
-        pos: "2_7",
-        subnet: "10.0.5.0",
-      },
-    },
-  });
-  const minerPush = pushed.find((p) => p.action === "updateThing");
-  const regPush = pushed.find((p) => p.action === "registerThing");
-  t.is(minerPush.params[0].info.location, "miner.room");
-  t.is(minerPush.params[0].info.container, "group-5");
-  t.is(minerPush.params[0].info.pos, "2_7");
-  t.is(minerPush.params[0].info.subnet, "10.0.5.0");
-  const move = regPush.params[0].info.partsMoves[0];
-  t.is(move.toContainer, "group-5");
-  t.is(move.toPos, "2_7");
-});
-
-test("handlers: createWorkOrder Type 2 (move) applies deviceStatus to the device and records it in partsMoves", async (t) => {
-  const pushed = [];
-  const ctx = buildMinerMoveCtx(pushed, {
-    location: "miner.room",
-    container: "group-3",
-    pos: "1_2",
-    status: "in_operation",
-  });
-=======
       deviceType: 'miner',
       deviceModel: 'M56',
       deviceIdentifier: 'MN-1',
@@ -498,7 +466,6 @@ test("handlers: createWorkOrder Type 2 (move) applies deviceStatus to the device
 test('handlers: createWorkOrder Type 2 (move) applies deviceStatus to the device and records it in partsMoves', async (t) => {
   const pushed = []
   const ctx = buildMinerMoveCtx(pushed, { location: 'miner.room', container: 'group-3', pos: '1_2', status: 'in_operation' })
->>>>>>> f3a72316279e6f95c550dc299aa3cbcb15d1d128
   await handlers.createWorkOrder(ctx, {
     ...userMeta(),
     body: {
