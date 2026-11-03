@@ -83,6 +83,7 @@ function rollupLocalDaysMean (log, timezone, field) {
 
 async function getDailySeries (ctx, start, end, handler, field, timezone, refresh = false, cacheTag = '') {
   const cache = getDailySeriesCache(ctx)
+  const inflight = (ctx._dailySeriesInflight ??= new Map())
   const now = Date.now()
   const months = localMonthsInRange(start, end, timezone)
   // A month that has ended can be answered from cache, but only a month the request
@@ -93,47 +94,97 @@ async function getDailySeries (ctx, start, end, handler, field, timezone, refres
 
   const byDay = {}
   const missing = []
+  const waits = []
 
   for (const month of months) {
+    const key = dailySeriesCacheKey(month.key, timezone, field + cacheTag)
     // refresh skips the read so a backfilled month is recomputed, but the fresh
-    // rollup is still stored below and serves every later request.
-    const cached = ended(month) && !refresh
-      ? cache.get(dailySeriesCacheKey(month.key, timezone, field + cacheTag), now)
-      : undefined
-    if (cached) Object.assign(byDay, cached)
-    else missing.push(month)
+    // rollup is still stored below and serves every later request. It also skips
+    // the in-flight reuse: a refresh caller is promised exactly one handler call
+    // over its whole span (getRevenueSummary's coverage tracking counts on it).
+    const cached = ended(month) && !refresh ? cache.get(key, now) : undefined
+    if (cached) {
+      Object.assign(byDay, cached)
+      continue
+    }
+
+    // A whole month another request is already rolling up is awaited rather than
+    // recomputed: one financials tab fires several overlapping windows at once,
+    // and each used to re-scan the same cold months.
+    const pending = !refresh && cacheable(month) ? inflight.get(key) : undefined
+    if (pending) {
+      waits.push(pending.then((monthDays) => Object.assign(byDay, monthDays)))
+      continue
+    }
+
+    missing.push(month)
   }
 
   if (missing.length) {
     // One query over the span the misses cover, clamped to what was actually asked for -
-    // the first and last month of a range are usually partial.
+    // the first and last month of a range are usually partial. Each cacheable month in
+    // it is published to concurrent callers before the fetch, settled from its slice of
+    // the result below.
+    const deferred = new Map()
+    for (const month of missing) {
+      if (!cacheable(month)) continue
+      const key = dailySeriesCacheKey(month.key, timezone, field + cacheTag)
+      const entry = { key }
+      entry.promise = new Promise((resolve, reject) => {
+        entry.resolve = resolve
+        entry.reject = reject
+      })
+      // A failure is rethrown to this caller either way; without a second caller
+      // listening, the rejected deferred must not surface as unhandled.
+      entry.promise.catch(() => {})
+      inflight.set(key, entry.promise)
+      deferred.set(month.key, entry)
+    }
+
     const span = {
       start: Math.max(start, missing[0].start),
       end: Math.min(end, missing[missing.length - 1].end)
     }
-    // A window ending exactly on a month boundary leaves a zero-width edge month; the
-    // handlers reject start >= end, and there is nothing in it to fetch anyway.
-    const { log } = span.end > span.start
-      ? await handler(ctx, { query: { start: span.start, end: span.end, interval: '1h' } })
-      : { log: [] }
+    // A window ending exactly on a month boundary leaves a zero-width edge month once
+    // the earlier months are answered from cache or a concurrent caller; the handlers
+    // reject start >= end, and stepping back one millisecond cannot add an hour bucket,
+    // so the boundary hour stays in the series exactly as a cold full-span fetch has it.
+    if (span.end === span.start) span.start -= 1
 
-    const byMonthLog = new Map()
-    for (const entry of log) {
-      if (!entry || typeof entry.ts !== 'number') continue
-      const monthKey = localMonthKey(entry.ts, timezone)
-      const monthLog = byMonthLog.get(monthKey) ?? []
-      monthLog.push(entry)
-      byMonthLog.set(monthKey, monthLog)
-    }
+    try {
+      const { log } = await handler(ctx, { query: { start: span.start, end: span.end, interval: '1h' } })
 
-    for (const month of missing) {
-      const monthDays = rollupLocalDaysMean(byMonthLog.get(month.key) ?? [], timezone, field)
-      Object.assign(byDay, monthDays)
-      if (cacheable(month)) {
-        cache.set(dailySeriesCacheKey(month.key, timezone, field + cacheTag), monthDays, now)
+      const byMonthLog = new Map()
+      for (const entry of log) {
+        if (!entry || typeof entry.ts !== 'number') continue
+        const monthKey = localMonthKey(entry.ts, timezone)
+        const monthLog = byMonthLog.get(monthKey) ?? []
+        monthLog.push(entry)
+        byMonthLog.set(monthKey, monthLog)
       }
+
+      for (const month of missing) {
+        const monthDays = rollupLocalDaysMean(byMonthLog.get(month.key) ?? [], timezone, field)
+        Object.assign(byDay, monthDays)
+        const entry = deferred.get(month.key)
+        if (entry) {
+          cache.set(entry.key, monthDays, now)
+          // A concurrent refresh may have replaced the published promise with its
+          // own; only this caller's own entry is retired.
+          if (inflight.get(entry.key) === entry.promise) inflight.delete(entry.key)
+          entry.resolve(monthDays)
+        }
+      }
+    } catch (err) {
+      for (const entry of deferred.values()) {
+        if (inflight.get(entry.key) === entry.promise) inflight.delete(entry.key)
+        entry.reject(err)
+      }
+      throw err
     }
   }
+
+  await Promise.all(waits)
 
   // A cached month is whole, so clamp to the local days [start, end] touches.
   const firstDay = localDayStart(start, timezone)
@@ -347,6 +398,15 @@ function processEnergyData (results, aggrField, timezone) {
 async function getPoolRebates (ctx, start, end) {
   if (!ctx.globalDataLib) return []
   return await getCombinedPoolRebates(ctx, { start, end })
+}
+
+// Rebates land on a standalone receiver address, not a pool account, so a
+// phase claims them through pool.rebateAddresses. A rebate no phase claims
+// stays in the site total only, rather than leaking into every phase.
+function filterPhaseRebates (poolRebates, phase) {
+  const addresses = lPhases.getPhaseRebateAddresses(phase)
+  if (!addresses.size) return []
+  return poolRebates.filter((row) => addresses.has(row?.receiver))
 }
 
 function processForecastHistory (results, timezone) {
@@ -937,8 +997,16 @@ async function getRevenueSummary (ctx, req) {
   const phaseHashrate = phase
     ? (c, r) => getHashrate(c, { ...r, query: { ...r.query, phase: phase.id } })
     : getHashrate
+  // A phase always recomputes (refresh below), so getDailySeries makes exactly one
+  // call over [start, end]; keep its hours to tell which ones had no entry.
+  const phaseCoverage = { hours: new Set(), missingHours: 0 }
   const phaseConsumption = phase
-    ? (c, r) => getConsumption(c, { ...r, query: { ...r.query, phase: phase.id } })
+    ? async (c, r) => {
+      const res = await getConsumption(c, { ...r, query: { ...r.query, phase: phase.id } })
+      for (const entry of res.log) phaseCoverage.hours.add(entry.ts)
+      phaseCoverage.missingHours += res.summary.missingHours
+      return res
+    }
     : getConsumption
   const phaseCacheTag = phase ? `|${phase.id}` : ''
 
@@ -1020,17 +1088,22 @@ async function getRevenueSummary (ctx, req) {
   const currentBtcPrice = extractCurrentPrice(currentPriceResults)
   const { daily: dailyRevenue, missingPriceBuckets } = await priceDailyRevenue(ctx, {
     txEntries,
-    rebates: phase ? [] : poolRebates,
+    rebates: phase ? filterPhaseRebates(poolRebates, phase) : poolRebates,
     dailyPrices,
     currentBtcPrice,
     timezone,
     trackFees: true
   })
   const costsByMonth = processCostsData(productionCosts)
-  if (phase && phase.consumption?.source === lPhases.CONSUMPTION_SOURCES.MANUAL) {
-    // Site opex from Cost Input belongs to the site build-out; a manual-source
-    // phase (the container) carries only its energy costs.
-    for (const month of Object.values(costsByMonth)) month.operationalCostPerDay = 0
+  if (phase) {
+    for (const month of Object.values(costsByMonth)) {
+      // A stored energy cost is the site's whole bill; a phase prices its own
+      // consumption at the month's LCOE instead.
+      month.energyCostPerDay = null
+      // Site opex from Cost Input belongs to the site build-out; a manual-source
+      // phase (the container) carries only its energy costs.
+      if (phase.consumption?.source === lPhases.CONSUMPTION_SOURCES.MANUAL) month.operationalCostPerDay = 0
+    }
   }
   const dailyBlocks = processBlockData(blockResults, timezone)
   const nominalPowerMW = phase
@@ -1038,13 +1111,15 @@ async function getRevenueSummary (ctx, req) {
     : extractNominalPower(globalConfigResults)
   const dailyForecast = processForecastHistory(forecastResults, timezone)
   const taxFees = extractForecastSettings(forecastSettingsResults).miningRevenueTaxFees || {}
+  const missingHoursByDay = phase ? countMissingHoursByDay(phaseCoverage.hours, start, end, timezone) : {}
 
   const allDays = new Set([
     ...Object.keys(dailyRevenue),
     ...Object.keys(dailyForecast),
     ...Object.keys(dailyPower),
     ...Object.keys(dailyHashrate),
-    ...Object.keys(dailyPrices)
+    ...Object.keys(dailyPrices),
+    ...Object.keys(missingHoursByDay)
   ])
 
   const log = []
@@ -1062,6 +1137,11 @@ async function getRevenueSummary (ctx, req) {
     const revenueUSD = revenue.revenueUSD || 0
     const feesUSD = revenue.feesUSD || 0
 
+    // A phase day with no consumption entry at all is unknown: power and energy stay
+    // 0 so costs still add up, but utilization and downtime are null rather than
+    // reading as an idle day. Partially covered days extrapolate the mean of the
+    // hours present; missingHours flags them.
+    const powerKnown = !phase || dayTs in dailyPower
     const powerW = dailyPower[dayTs] || 0
     const consumptionMWh = (powerW * 24) / 1000000
     // A day the hashrate series never reported is unknown, not zero. Zero-filling it here
@@ -1085,7 +1165,7 @@ async function getRevenueSummary (ctx, req) {
     const miningNetUSD = revenueUSD - revenueUSD * (taxFees.percent || 0) / 100 - (taxFees.fixed || 0) * consumptionMWh
 
     const actualPowerMW = powerW / 1000000
-    const powerUtilization = nominalPowerMW > 0
+    const powerUtilization = nominalPowerMW > 0 && powerKnown
       ? safeDiv(actualPowerMW, nominalPowerMW)
       : null
 
@@ -1123,7 +1203,8 @@ async function getRevenueSummary (ctx, req) {
       powerUtilization,
       availableEnergyMWh: 0,
       nominalConsumptionMWh,
-      downtimeMWh: nominalPowerMW > 0 ? nominalConsumptionMWh - consumptionMWh : null,
+      downtimeMWh: nominalPowerMW > 0 && powerKnown ? nominalConsumptionMWh - consumptionMWh : null,
+      ...(phase && { missingHours: missingHoursByDay[dayTs] || 0 }),
       lcoeUsdPerMwh,
       energySalesGrossUSD: fc.energySalesGrossUSD || 0,
       energySalesTaxesAndFeesUSD: fc.energySalesTaxesAndFeesUSD || 0,
@@ -1150,10 +1231,73 @@ async function getRevenueSummary (ctx, req) {
   for (const entry of aggregated) {
     entry.btcProductionCost = safeDiv(entry.totalCostsUSD, entry.revenueBTC)
     entry.miningConsumptionMWh ??= null
+    // Downtime is known exactly when utilization is; the period sum reads null as 0.
+    if (entry.powerUtilization === null) entry.downtimeMWh = null
   }
   const summary = calculateDetailedRevenueSummary(aggregated, currentBtcPrice)
+  if (phase) summary.missingHours = phaseCoverage.missingHours
 
-  return { log: aggregated, summary: { ...summary, ...pricingStatus(missingPriceBuckets) } }
+  return {
+    log: aggregated,
+    summary: { ...summary, ...pricingStatus(missingPriceBuckets), ...resolveCapex(ctx, phase, globalConfigResults) }
+  }
+}
+
+// Capex is fixed build-out data, so it lives in the ork global config rather
+// than the UI-edited Cost Input: the first ork entry carrying it wins.
+function extractCapexConfig (globalConfigResults) {
+  for (const res of globalConfigResults || []) {
+    if (!res || res.error) continue
+    for (const entry of (Array.isArray(res) ? res : [res])) {
+      if (entry && (entry.capexUsd !== undefined || entry.phaseCapexUsd !== undefined)) return entry
+    }
+  }
+  return {}
+}
+
+/**
+ * Capex follows the opex split: the global config's capexUsd is the site
+ * build-out and belongs to every phase but a manual-source one, which carries
+ * its own build-out under phaseCapexUsd[id]. The site view sums the build-out
+ * and every such phase. A phase whose figure is not configured yet is listed in
+ * capexMissingPhases instead of counting as zero, so a partial site total is
+ * never mistaken for a complete one.
+ */
+function resolveCapex (ctx, phase, globalConfigResults) {
+  const amount = (v) => (Number.isFinite(v) ? v : null)
+  const hasOwnCapex = (p) => p?.consumption?.source === lPhases.CONSUMPTION_SOURCES.MANUAL
+  const capexConfig = extractCapexConfig(globalConfigResults)
+  const siteCapexUsd = amount(capexConfig.capexUsd)
+
+  const ownPhases = phase
+    ? (hasOwnCapex(phase) ? [phase] : [])
+    : (lPhases.getPhases(ctx) || []).filter(hasOwnCapex)
+  const includesSite = !phase || !hasOwnCapex(phase)
+
+  const parts = includesSite ? [siteCapexUsd] : []
+  const capexMissingPhases = []
+  for (const p of ownPhases) {
+    const value = amount(capexConfig.phaseCapexUsd?.[p.id])
+    if (value === null) capexMissingPhases.push(p.id)
+    parts.push(value)
+  }
+
+  const known = parts.filter((v) => v !== null)
+  return {
+    capexUsd: known.length ? known.reduce((a, b) => a + b, 0) : null,
+    capexMissingPhases
+  }
+}
+
+// Elapsed hours of [start, end] with no consumption entry, per local day.
+function countMissingHoursByDay (presentHours, start, end, timezone) {
+  const byDay = {}
+  for (const ts of lPhases.elapsedHourStarts(start, end)) {
+    if (presentHours.has(ts)) continue
+    const dayTs = localDayStart(ts, timezone)
+    byDay[dayTs] = (byDay[dayTs] || 0) + 1
+  }
+  return byDay
 }
 
 function calculateDetailedRevenueSummary (log, currentBtcPrice) {
@@ -1201,7 +1345,7 @@ function calculateDetailedRevenueSummary (log, currentBtcPrice) {
     acc.costsUSD += entry.totalCostsUSD || 0
     acc.availableEnergyMWh += entry.availableEnergyMWh || 0
     acc.nominalConsumptionMWh += entry.nominalConsumptionMWh || 0
-    acc.downtimeMWh += entry.downtimeMWh || 0
+    if (entry.downtimeMWh != null) acc.downtimeMWh = (acc.downtimeMWh ?? 0) + entry.downtimeMWh
     acc.payoutBTC += entry.payoutBTC || 0
     acc.rebateBTC += entry.rebateBTC || 0
     acc.energySalesGrossUSD += entry.energySalesGrossUSD || 0
@@ -1237,7 +1381,7 @@ function calculateDetailedRevenueSummary (log, currentBtcPrice) {
     costsUSD: 0,
     availableEnergyMWh: 0,
     nominalConsumptionMWh: 0,
-    downtimeMWh: 0,
+    downtimeMWh: null,
     payoutBTC: 0,
     rebateBTC: 0,
     energySalesGrossUSD: 0,
@@ -1769,6 +1913,7 @@ module.exports = {
   processHourlyRevenues,
   calculateHourlyRevenueSummary,
   getRevenueSummary,
+  resolveCapex,
   getHashRevenue,
   getPowerCost,
   processDailyRevenueBtc,

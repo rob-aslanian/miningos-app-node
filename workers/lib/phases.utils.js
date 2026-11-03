@@ -74,6 +74,23 @@ function getPhaseUsernames (phase) {
   return names
 }
 
+/**
+ * Receiver addresses whose pool rebates belong to a phase
+ * (`pool.rebateAddresses`). Rebates are paid to a standalone address rather
+ * than a pool account, so they need their own list; a phase without one
+ * claims no rebates.
+ */
+function getPhaseRebateAddresses (phase) {
+  const addresses = new Set()
+  const configured = phase?.pool?.rebateAddresses
+  if (Array.isArray(configured)) {
+    for (const addr of configured) {
+      if (typeof addr === 'string' && addr) addresses.add(addr)
+    }
+  }
+  return addresses
+}
+
 function hasMinerTelemetry (phase) {
   return !phase || phase.minerTelemetry !== false
 }
@@ -140,6 +157,20 @@ function getPhaseConsumptionSource (phase) {
   throw new Error('ERR_PHASE_CONSUMPTION_UNCONFIGURED')
 }
 
+const HOUR_MS = 60 * 60 * 1000
+
+/**
+ * Hour starts in [start, end] that have fully elapsed, i.e. the hours a phase's
+ * consumption series is expected to cover. The running hour has no manual entry
+ * yet by design, so it is not counted as missing.
+ */
+function elapsedHourStarts (start, end, now = Date.now()) {
+  const last = Math.min(end, now - HOUR_MS)
+  const hours = []
+  for (let ts = Math.ceil(start / HOUR_MS) * HOUR_MS; ts <= last; ts += HOUR_MS) hours.push(ts)
+  return hours
+}
+
 module.exports = {
   phaseError,
   PHASE_TOTAL,
@@ -148,9 +179,11 @@ module.exports = {
   resolvePhase,
   getPhaseAccountKeys,
   getPhaseUsernames,
+  getPhaseRebateAddresses,
   hasMinerTelemetry,
   getPoolOnlyPhases,
   getPoolOnlyAccountKeys,
   getPhaseNominals,
-  getPhaseConsumptionSource
+  getPhaseConsumptionSource,
+  elapsedHourStarts
 }

@@ -89,6 +89,29 @@ test('combinePoolRebates keeps manual winners and collapses repeated auto rows',
   t.is(combined.filter((r) => r.txid === TXID_B).length, 1)
 })
 
+test('combinePoolRebates keeps every per-address row of one transaction', (t) => {
+  // A tx paying both phases' rebate addresses syncs as one row per receiver.
+  const auto = [
+    { ts: 3, txid: TXID_A, amountBTC: 0.5, receiver: 'addr-phase1', source: 'auto' },
+    { ts: 3, txid: TXID_A, amountBTC: 0.3, receiver: 'addr-phase15', source: 'auto' },
+    { ts: 3, txid: TXID_A, amountBTC: 0.3, receiver: 'addr-phase15', source: 'auto' }
+  ]
+
+  const combined = combinePoolRebates([], auto)
+
+  t.alike(combined.map((r) => [r.receiver, r.amountBTC]),
+    [['addr-phase1', 0.5], ['addr-phase15', 0.3]],
+    'rows collapse per (txid, receiver), not per txid')
+
+  const corrected = combinePoolRebates(
+    [{ ts: 3, txid: TXID_A, amountBTC: 0.25, receiver: 'addr-phase15', source: 'manual' }],
+    auto
+  )
+  t.alike(corrected.map((r) => [r.receiver, r.amountBTC, r.source]),
+    [['addr-phase15', 0.25, 'manual'], ['addr-phase1', 0.5, 'auto']],
+    'a manual correction replaces only the half it addresses')
+})
+
 test('getCombinedPoolRebates degrades to manual-only when the worker fails', async (t) => {
   const manual = [{ ts: 1, txid: TXID_A, source: 'manual' }]
   const c = ctx({ manual, autoResults: new Error('ERR_NET') })
@@ -251,4 +274,33 @@ test('getGlobalData paginates, sorts and projects the combined rebate list', asy
   })
   t.alike(Object.keys(grouped).sort(), ['auto', 'manual'])
   t.is(grouped.auto.length, 2)
+})
+
+test('getGlobalData tags each rebate with the phase its receiver belongs to', async (t) => {
+  const c = ctx({
+    manual: [{ ts: 10, txid: TXID_C, receiver: 'bc1qother', source: 'manual' }],
+    autoResults: [[
+      { txid: TXID_A, ts: 20, receiver: 'bc1qphase1' },
+      { txid: TXID_A, ts: 20, receiver: 'bc1qphase15' }
+    ]]
+  })
+  c.conf = {
+    featureConfig: {
+      phases: [
+        { id: 'phase1', pool: { rebateAddresses: ['bc1qphase1'] } },
+        { id: 'phase1_5', pool: { rebateAddresses: ['bc1qphase15'] } }
+      ]
+    }
+  }
+
+  const rows = await getGlobalData(c, { query: { type: GLOBAL_DATA_TYPES.POOL_REBATES, sort: '{"ts":1}' } })
+
+  t.alike(rows.map((r) => [r.txid, r.phase]), [[TXID_C, null], [TXID_A, 'phase1'], [TXID_A, 'phase1_5']])
+})
+
+test('getGlobalData leaves rebates untagged on a site without phases', async (t) => {
+  const rows = await getGlobalData(ctx({ autoResults: [[{ txid: TXID_A, ts: 1, receiver: 'bc1qphase1' }]] }), {
+    query: { type: GLOBAL_DATA_TYPES.POOL_REBATES }
+  })
+  t.absent('phase' in rows[0])
 })

@@ -1,14 +1,16 @@
 'use strict'
 const gLibUtilBase = require('@bitfinex/lib-js-util-base')
-const { GLOBAL_DATA_TYPES, LOCKED_TIMEZONE_DEFAULT, POOL_REBATE_SOURCES } = require('../../constants')
+const { GLOBAL_DATA_TYPES, LOCKED_TIMEZONE_DEFAULT, POOL_REBATE_SOURCES, AUTH_PERMISSIONS, REVENUE_ONLY_CONFIG_KEYS } = require('../../constants')
 const { parseJsonQueryParam, sanitizeIncludeFields } = require('../../utils')
 const {
   getAutoPoolRebates,
   getCombinedPoolRebates,
+  tagRebatePhases,
   updateAutoPoolRebate,
   deleteAutoPoolRebate
 } = require('./rebates.utils')
 const { priceBucket, fetchBucketPrices } = require('./finance.utils')
+const { getPhases } = require('../../phases.utils')
 
 async function getGlobalData (ctx, req) {
   const type = req.query.type
@@ -67,10 +69,14 @@ async function getPoolRebatesData (ctx, req, range) {
     (range.lt === undefined || row.ts < range.lt) &&
     (range.lte === undefined || row.ts <= range.lte))
 
+  // On a phased site every row says which phase claims it.
+  const phases = getPhases(ctx)
+  const rows = phases ? tagRebatePhases(bounded, phases) : bounded
+
   const offset = req.query.offset !== undefined ? Number(req.query.offset) : undefined
   const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined
 
-  const res = ctx.globalDataLib.filterData(bounded, {
+  const res = ctx.globalDataLib.filterData(rows, {
     queryJSON: req.query.query,
     fields: req.query.fields,
     sort: req.query.sort,
@@ -180,6 +186,25 @@ async function getGlobalConfig (ctx, req, rep) {
   return await ctx.dataProxy.requestDataMap('getGlobalConfig', req.query)
 }
 
+// Capex is revenue data, gated like Cost Input was. The config route is open to any
+// logged-in user and its response is cached for all of them, so the keys are
+// dropped per caller on a copy, never on the cached entries themselves.
+
+function omitRevenueOnlyKeys (entry) {
+  if (Array.isArray(entry)) return entry.map(omitRevenueOnlyKeys)
+  if (!entry || typeof entry !== 'object') return entry
+  const rest = { ...entry }
+  for (const key of REVENUE_ONLY_CONFIG_KEYS) delete rest[key]
+  return rest
+}
+
+async function redactGlobalConfig (ctx, req, results) {
+  if (ctx.noAuth) return results
+  const canSeeRevenue = await ctx.authLib.tokenHasPerms(req._info.authToken, false, [AUTH_PERMISSIONS.REVENUE])
+  if (canSeeRevenue || !Array.isArray(results)) return results
+  return results.map(omitRevenueOnlyKeys)
+}
+
 async function setGlobalConfig (ctx, req, rep) {
   return await ctx.dataProxy.requestDataMap('setGlobalConfig', req.body.data)
 }
@@ -191,5 +216,6 @@ module.exports = {
   getFeatures,
   setFeatures,
   getGlobalConfig,
+  redactGlobalConfig,
   setGlobalConfig
 }

@@ -6,13 +6,25 @@ const { GLOBAL_DATA_TYPES, LCOE_SOURCES, USER_SETTINGS_TYPE, POOL_REBATE_SOURCES
 const gLibUtilBase = require('@bitfinex/lib-js-util-base')
 const { isValidJsonObject } = require('./utils')
 
+function isValidAmount (val) {
+  return val === undefined || val === null || (Number.isFinite(val) && val >= 0)
+}
+
+// Capex is read from the ork global config (capexUsd / phaseCapexUsd), not
+// edited through Cost Input. These keys are dropped from saves and from the
+// stored doc so a stale copy cannot linger beside the configured one.
+const CAPEX_FIELDS = ['capexUsd', 'phases']
+
+function omitCapexFields (data) {
+  const rest = { ...data }
+  for (const field of CAPEX_FIELDS) delete rest[field]
+  return rest
+}
+
 function validateCostParameterFields (data) {
-  const amounts = ['minerAmortizationUsd', 'infraAmortizationUsd', 'capexUsd']
+  const amounts = ['minerAmortizationUsd', 'infraAmortizationUsd']
   for (const field of amounts) {
-    const val = data[field]
-    if (val !== undefined && val !== null && (!Number.isFinite(val) || val < 0)) {
-      throw new Error('ERR_INVALID_AMORTIZATION')
-    }
+    if (!isValidAmount(data[field])) throw new Error('ERR_INVALID_AMORTIZATION')
   }
 
   const { marginPct } = data
@@ -157,14 +169,20 @@ class GlobalDataLib {
   async setCostParametersData (data) {
     if (!isValidJsonObject(data)) throw new Error('ERR_INVALID_JSON')
 
-    const { year, month, ...fields } = data
-    const current = await this.getGloabalDbDataForType(GLOBAL_DATA_TYPES.COST_PARAMETERS)
+    const { year, month, ...rest } = data
+    const fields = omitCapexFields(rest)
+    const current = omitCapexFields(await this.getGloabalDbDataForType(GLOBAL_DATA_TYPES.COST_PARAMETERS))
 
-    // No year/month: save the site defaults, keeping whatever monthly overrides are already stored.
+    // No year/month: save the site defaults, keeping whatever monthly overrides are
+    // already stored when the payload leaves them out.
     if (year === undefined && month === undefined) {
       validateCostParameterFields(fields)
       return this.saveGlobalDataForType(
-        { ...fields, site: this.site, overrides: fields.overrides ?? current.overrides },
+        {
+          ...fields,
+          site: this.site,
+          overrides: fields.overrides ?? current.overrides
+        },
         GLOBAL_DATA_TYPES.COST_PARAMETERS
       )
     }

@@ -4,6 +4,7 @@ const test = require('brittle')
 const {
   getHashrate,
   monthlyHashesCache,
+  dailyHashesCache,
   calculateHashrateSummary,
   getConsumption,
   rollupLocalConsumption,
@@ -47,6 +48,7 @@ const {
   computeInstalledCapacity,
   getDowntime,
   indexForecastDecisionsByHour,
+  toHourlyPower,
   buildHourlyDowntime,
   aggregateDowntimeDaily,
   calculateDowntimeSummary,
@@ -54,6 +56,7 @@ const {
   bucketPoolHashrate
 } = require('../../../workers/lib/server/handlers/metrics.handlers')
 const { withDataProxy } = require('../helpers/mockHelpers')
+const { clearPhaseHourlyCache, phaseHourlyCache } = require('../../../workers/lib/server/lib/phaseConsumptionCache')
 const { METRICS_TIME } = require('../../../workers/lib/constants')
 
 // ==================== Hashrate Tests ====================
@@ -1119,6 +1122,53 @@ test('getHashrate - daily buckets are the site local days, bounded by start/end'
   t.is(result.log[0].pctOfNominal, 100)
   t.is(result.log[1].pctOfNominal, 50)
   t.is(result.summary.avgHashrateMhs, 125)
+})
+
+test('getHashrate - in a +05:30 zone the first local day starts at start, like consumption', async (t) => {
+  // Local midnight in Asia/Kolkata is 18:30Z, so the store's first hourly bucket is
+  // labelled 18:00Z - half an hour before `start`, in the previous local day.
+  const start = Date.UTC(2026, 9, 10, 18, 30)
+  const end = start + 2 * L_DAY - 1
+  const rows = []
+  for (let ts = start - L_HOUR / 2; ts <= end; ts += L_HOUR) rows.push({ ts, hashrate_mhs_5m_sum_aggr: 100 })
+  const ctx = localSiteCtx(rows)
+
+  const daily = await getHashrate(ctx, { query: { start, end, interval: '1d', timezone: 'Asia/Kolkata' } })
+
+  t.alike(daily.log.map(({ ts, timeRange }) => ({ ts, timeRange })), [
+    { ts: start, timeRange: { startTs: start, endTs: start + L_DAY - 1 } },
+    { ts: start + L_DAY, timeRange: { startTs: start + L_DAY, endTs: end } }
+  ], 'no empty bucket before the first local day')
+
+  const hourly = await getHashrate(ctx, { query: { start, end, interval: '1h', timezone: 'Asia/Kolkata' } })
+  t.is(hourly.log[0].ts, start, 'the straddling hour is clamped to start')
+})
+
+test('getHashrate - groupBy days are the site local days, bounded by start/end', async (t) => {
+  const captured = []
+  // 2026-10-06 00:00 local to 2026-10-12 23:59:59.999 local
+  const start = 1791259200000
+  const end = 1791863999999
+  const rows = []
+  for (let ts = start; ts <= end; ts += L_HOUR) {
+    // the first local day's hours alternate 100/300, so it averages 200
+    const first = ts < start + L_DAY
+    rows.push({ ts, hashrate_mhs_5m_type_group_sum_aggr: { 'miner-a': first ? (ts / L_HOUR % 2 ? 300 : 100) : 50 } })
+  }
+  // an hour with no group map is skipped, not counted as zero
+  rows.push({ ts: start + L_DAY / 2 + 1, hashrate_mhs_5m_type_group_sum_aggr: null })
+  const ctx = localSiteCtx(rows, { onRequest: (payload) => captured.push(payload) })
+
+  const result = await getHashrate(ctx, { query: { start, end, groupBy: 'miner' } })
+
+  t.is(captured[0].key, 'stat-30m')
+  t.is(captured[0].groupRange, '1H', 'rolled up from hourly buckets')
+  t.is(result.log.length, 7, 'one entry per local day')
+  t.is(result.log[0].ts, start, 'the first entry starts at the requested start')
+  t.alike(result.log[0].timeRange, { startTs: start, endTs: start + L_DAY - 1 })
+  t.alike(result.log[6].timeRange, { startTs: start + 6 * L_DAY, endTs: end }, 'the last entry ends at the requested end')
+  t.alike(result.log[0].hashrateMhs, { 'miner-a': 200 }, 'a group averages its hours')
+  t.alike(result.log[1].hashrateMhs, { 'miner-a': 50 })
 })
 
 test('getEfficiency - daily buckets are the site local days, bounded by start/end', async (t) => {
@@ -5098,7 +5148,7 @@ test('calculateDowntimeSummary - averages skip null-rate entries', (t) => {
 
 test('buildHourlyDowntime + aggregateDowntimeDaily - numeric ts entries fall back to no timeRange', (t) => {
   const hourly = buildHourlyDowntime(
-    [{ ts: DOWNTIME_DAY_TS, site_power_w: 5000000 }],
+    toHourlyPower([{ ts: DOWNTIME_DAY_TS, site_power_w: 5000000 }]),
     10000000,
     new Map()
   )
@@ -5119,7 +5169,7 @@ test('aggregateDowntimeDaily - buckets on local days in the given zone', (t) => 
   // America/Campo_Grande is UTC-04:00 year-round, so local midnight is 04:00Z.
   const sep1 = Date.UTC(2026, 8, 1, 4)
   const hours = [sep1, sep1 + 19 * DOWNTIME_HOUR_MS, sep1 + 20 * DOWNTIME_HOUR_MS, sep1 + 24 * DOWNTIME_HOUR_MS]
-  const hourly = buildHourlyDowntime(hours.map(ts => ({ ts, site_power_w: 5000000 })), 10000000, new Map())
+  const hourly = buildHourlyDowntime(toHourlyPower(hours.map(ts => ({ ts, site_power_w: 5000000 }))), 10000000, new Map())
 
   const daily = aggregateDowntimeDaily(hourly, 'America/Campo_Grande')
   t.alike(daily.map(d => d.ts), [sep1, sep1 + 24 * DOWNTIME_HOUR_MS],
@@ -5701,6 +5751,37 @@ test('getHashrate - pool-only phase serves its accounts from hashrate-history', 
   t.is(res.summary.avgPoolHashrateMhs, 5e13 / 1e6)
 })
 
+test('getHashrate - pool-only phase buckets match the requested range, like consumption and efficiency', async (t) => {
+  // Local midnight in a +05:30 zone: on the UTC grid the first day started 5.5h before
+  // `start` and the last one ran 18.5h past `end`.
+  const start = Date.UTC(2026, 8, 30, 18, 30)
+  const end = start + 2 * 24 * PHASE_HOUR_MS - 1
+  const samples = [start + PHASE_HOUR_MS, start + 30 * PHASE_HOUR_MS].map((ts) => ({
+    ts, poolType: 'ocean', username: 'addr2', hashrate: 5e13
+  }))
+  const ctx = phaseCtx(async (key, method) => {
+    if (method === 'getWrkExtData') return [{ hashrateHistory: samples }]
+    return []
+  })
+
+  const daily = await getHashrate(ctx, {
+    query: { start, end, interval: '1d', timezone: 'Asia/Kolkata', phase: 'phase1_5' }
+  })
+
+  t.alike(daily.log.map(({ ts, timeRange }) => ({ ts, timeRange })), [
+    { ts: start, timeRange: { startTs: start, endTs: start + 24 * PHASE_HOUR_MS - 1 } },
+    { ts: start + 24 * PHASE_HOUR_MS, timeRange: { startTs: start + 24 * PHASE_HOUR_MS, endTs: end } }
+  ])
+
+  const hourly = await getHashrate(ctx, {
+    query: { start, end: start + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1_5' }
+  })
+
+  t.alike(hourly.log.map(({ ts, timeRange }) => ({ ts, timeRange })), [
+    { ts: start + PHASE_HOUR_MS / 2, timeRange: { startTs: start + PHASE_HOUR_MS / 2, endTs: start + 1.5 * PHASE_HOUR_MS - 1 } }
+  ], 'whole hours inside the range, each carrying its timeRange')
+})
+
 test('getHashrate - pool overlay on a telemetry phase filters to its accounts', async (t) => {
   const ctx = phaseCtx(async (key, method, payload) => {
     if (method === 'tailLog') {
@@ -5745,6 +5826,75 @@ test('getHashrate - groupBy injects the synthetic pool-only group', async (t) =>
   t.is(res.log[0].hashrateMhs.HBM, 5e13 / 1e6, 'synthetic group carries the phase pool hashrate')
   t.ok(res.summary.groupedBy.HBM)
   t.is(extCalls.length, 1, 'one history read per pool-only phase')
+})
+
+// A site day off UTC: the FE's 1D asks for one local day, which resolves to '1h'.
+const SITE_DAY_START = PHASE_START + 4 * PHASE_HOUR_MS
+const SITE_DAY_END = SITE_DAY_START + 24 * PHASE_HOUR_MS - 1
+const hourTs = (i) => `${SITE_DAY_START + i * PHASE_HOUR_MS}-${SITE_DAY_START + (i + 1) * PHASE_HOUR_MS - 1}`
+
+test('getHashrate - a one-day groupBy reads the hourly buckets of the requested day', async (t) => {
+  let tailPayload = null
+  const ctx = phaseCtx(async (key, method, payload) => {
+    if (method === 'tailLog') {
+      tailPayload = payload
+      return [
+        { ts: hourTs(0), hashrate_mhs_5m_type_group_sum_aggr: { 'miner-wm-m63': 2e11 } },
+        { ts: hourTs(1), hashrate_mhs_5m_type_group_sum_aggr: { 'miner-wm-m63': 4e11 } }
+      ]
+    }
+    return []
+  }, null)
+
+  const res = await getHashrate(ctx, { query: { start: SITE_DAY_START, end: SITE_DAY_END, groupBy: 'miner' } })
+
+  t.is(tailPayload.key, 'stat-30m', 'hourly source, not the UTC daily row')
+  t.is(tailPayload.groupRange, '1H')
+  t.ok(tailPayload.shouldCalculateAvg)
+  t.alike(res.log.map(({ ts }) => ts), [SITE_DAY_START, SITE_DAY_START + PHASE_HOUR_MS])
+  t.alike(res.log[1].timeRange, { startTs: SITE_DAY_START + PHASE_HOUR_MS, endTs: SITE_DAY_START + 2 * PHASE_HOUR_MS - 1 })
+  t.is(res.summary.groupedBy['miner-wm-m63'].avgHashrateMhs, 3e11, 'average over the day\'s hours')
+})
+
+test('getHashrate - a one-day groupBy clamps an hour straddling start into the range', async (t) => {
+  const half = PHASE_HOUR_MS / 2
+  const ctx = phaseCtx(async (key, method) => method === 'tailLog'
+    ? [{ ts: `${SITE_DAY_START - half}-${SITE_DAY_START + half - 1}`, hashrate_mhs_5m_type_group_sum_aggr: { 'miner-wm-m63': 2e11 } }]
+    : [], null)
+
+  const res = await getHashrate(ctx, { query: { start: SITE_DAY_START, end: SITE_DAY_END, groupBy: 'miner' } })
+
+  t.is(res.log[0].ts, SITE_DAY_START)
+  t.alike(res.log[0].timeRange, { startTs: SITE_DAY_START, endTs: SITE_DAY_START + half - 1 })
+})
+
+test('getHashrate - a one-day groupBy adds the pool-only group hour by hour', async (t) => {
+  const samples = [
+    { ts: SITE_DAY_START + 10 * 60 * 1000, poolType: 'ocean', username: 'addr2', hashrate: 4e13 },
+    { ts: SITE_DAY_START + PHASE_HOUR_MS + 10 * 60 * 1000, poolType: 'ocean', username: 'addr2', hashrate: 6e13 },
+    { ts: SITE_DAY_START + 10 * 60 * 1000, poolType: 'ocean', username: 'addr1', hashrate: 6e14 }
+  ]
+  for (const [groupBy, aggr, key] of [
+    ['miner', 'hashrate_mhs_5m_type_group_sum_aggr', 'HBM'],
+    ['container', 'hashrate_mhs_5m_container_group_sum_aggr', 'acme-container']
+  ]) {
+    const ctx = phaseCtx(async (k, method, payload) => {
+      if (method === 'tailLog') {
+        // The store as it answers: stat-1D is the UTC day's row, the hourly key the site's hours
+        if (payload.key === 'stat-1D') return [{ ts: PHASE_START + 24 * PHASE_HOUR_MS, [aggr]: { 'group-1': 2e11 } }]
+        return [0, 1, 2].map((i) => ({ ts: hourTs(i), [aggr]: { 'group-1': 2e11 } }))
+      }
+      if (method === 'getWrkExtData') return [{ hashrateHistory: samples }]
+      return []
+    })
+
+    const res = await getHashrate(ctx, { query: { start: SITE_DAY_START, end: SITE_DAY_END, groupBy } })
+
+    t.is(res.log[0].hashrateMhs[key], 4e13 / 1e6, `${key} in the first hour`)
+    t.is(res.log[1].hashrateMhs[key], 6e13 / 1e6, `${key} in the second hour`)
+    t.absent(key in res.log[2].hashrateMhs, `no ${key} for an hour the pool did not report`)
+    t.is(res.summary.groupedBy[key].avgHashrateMhs, 5e13 / 1e6, `${key} averaged over its reported hours`)
+  }
 })
 
 test('getHashrate - groupBy with phase=total injects like a phase-less request', async (t) => {
@@ -5827,7 +5977,7 @@ test('getPoolHashrate - phase filters stats to the phase accounts', async (t) =>
 const PHASE_DCS_FEATURE = {
   ...PHASES_FEATURE,
   centralDCSSetup: { enabled: true },
-  phases: PHASES_FEATURE.phases.map(p => p.id === 'phase1' ? { ...p, consumption: { source: 'remainder', meterKey: 'CCM' } } : p)
+  phases: PHASES_FEATURE.phases.map(p => p.id === 'phase1' ? { ...p, consumption: { source: 'remainder', meterKey: 'Site-PM' } } : p)
 }
 
 // Serves the DCS meter rollup and the manual consumption log for the phase tests.
@@ -5854,13 +6004,13 @@ test('getEfficiency - pool-only phase divides its manual consumption by its pool
   t.is(res.summary.missingHours, 0)
 })
 
-test('getEfficiency - telemetry phase divides ccm minus manual by the fleet hashrate', async (t) => {
+test('getEfficiency - telemetry phase divides site PM minus manual by the fleet hashrate', async (t) => {
   const H = PHASE_HOUR_MS
   const ctx = phaseConsumptionCtx({
     meter: [
-      { ts: PHASE_START, by_meter_power_w: { ccm: 5000000, 'site-pm': 9000000 } },
-      { ts: PHASE_START + H, by_meter_power_w: { ccm: 4000000 } },
-      { ts: PHASE_START + 2 * H, by_meter_power_w: { ccm: 4000000 } }
+      { ts: PHASE_START, by_meter_power_w: { ccm: 9000000, 'site-pm': 5000000 } },
+      { ts: PHASE_START + H, by_meter_power_w: { 'site-pm': 4000000 } },
+      { ts: PHASE_START + 2 * H, by_meter_power_w: { 'site-pm': 4000000 } }
     ],
     manual: [
       { ts: PHASE_START, totalConsumptionMWh: 1 },
@@ -5876,12 +6026,45 @@ test('getEfficiency - telemetry phase divides ccm minus manual by the fleet hash
   const query = { start: PHASE_START, end: PHASE_START + 3 * H - 1, phase: 'phase1' }
 
   const hourly = await getEfficiency(ctx, { query: { ...query, interval: '1h' } })
-  t.alike(hourly.log.map(e => e.efficiencyWThs), [4000000 / 100, 3000000 / 200], '(ccm - manual) W over fleet TH/s')
+  t.alike(hourly.log.map(e => e.efficiencyWThs), [4000000 / 100, 3000000 / 200], '(site PM - manual) W over fleet TH/s')
   t.is(hourly.summary.missingHours, 1, 'the hour without hashrate is surfaced')
 
   const daily = await getEfficiency(ctx, { query: { ...query, interval: '1d' } })
   t.is(daily.log.length, 1)
   t.is(daily.log[0].efficiencyWThs, 3500000 / 150, 'mean power over mean hashrate, like the site series')
+})
+
+test('getEfficiency - telemetry phase counts the full-meter hours it keeps in manualMissingHours', async (t) => {
+  const H = PHASE_HOUR_MS
+  const ctx = phaseConsumptionCtx({
+    meter: [
+      { ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } },
+      { ts: PHASE_START + H, by_meter_power_w: { 'site-pm': 5000000 } },
+      { ts: PHASE_START + 2 * H, by_meter_power_w: { 'site-pm': 5000000 } }
+    ],
+    // no manual entry for the second and third hours
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1 }],
+    // the third hour has no hashrate sample, so it is missing rather than full-meter
+    hashrate: [
+      { ts: `${PHASE_START}-${PHASE_START + H - 1}`, hashrate_mhs_5m_sum_aggr: 1e8 },
+      { ts: `${PHASE_START + H}-${PHASE_START + 2 * H - 1}`, hashrate_mhs_5m_sum_aggr: 1e8 }
+    ]
+  })
+  const query = { start: PHASE_START, end: PHASE_START + 3 * H - 1, phase: 'phase1' }
+
+  const hourly = await getEfficiency(ctx, { query: { ...query, interval: '1h' } })
+  t.alike(hourly.log.map(e => e.efficiencyWThs), [4000000 / 100, 5000000 / 100])
+  t.is(hourly.summary.missingHours, 1)
+  t.is(hourly.summary.manualMissingHours, 1, 'only the kept hour is counted')
+
+  const daily = await getEfficiency(ctx, { query: { ...query, interval: '1d' } })
+  t.is(daily.summary.manualMissingHours, 1)
+
+  const consumption = await getConsumption(ctx, { query: { ...query, interval: '1h' } })
+  t.is(consumption.summary.manualMissingHours, 2, 'consumption keeps the hour efficiency drops')
+
+  const poolOnly = await getEfficiency(ctx, { query: { ...query, interval: '1h', phase: 'phase1_5' } })
+  t.is(poolOnly.summary.manualMissingHours, undefined, 'a manual phase carries no count')
 })
 
 test('getEfficiency - total divides site power by miner plus pool-only phase hashrate', async (t) => {
@@ -5939,8 +6122,8 @@ test('getConsumption - manual phase reads the logged hours and rolls them up', a
 test('getConsumption - remainder phase is its meter minus the manual hours', async (t) => {
   const ctx = phaseConsumptionCtx({
     meter: [
-      { ts: PHASE_START, by_meter_power_w: { ccm: 5000000, 'site-pm': 9000000 } },
-      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { ccm: 4000000 } }
+      { ts: PHASE_START, by_meter_power_w: { ccm: 9000000, 'site-pm': 5000000 } },
+      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { 'site-pm': 4000000 } }
     ],
     manual: [
       { ts: PHASE_START, totalConsumptionMWh: 1.5 },
@@ -5952,15 +6135,15 @@ test('getConsumption - remainder phase is its meter minus the manual hours', asy
     query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1' }
   })
 
-  t.alike(res.log.map(e => e.consumptionMWh), [3.5, 3], 'configured CCM matches the ccm meter key')
+  t.alike(res.log.map(e => e.consumptionMWh), [3.5, 3], 'configured Site-PM matches the site-pm meter key, not ccm')
   t.is(res.summary.totalConsumptionMWh, 6.5)
 })
 
-test('getConsumption - an hour without a manual entry is missing, not zero', async (t) => {
+test('getConsumption - an hour without a manual entry subtracts zero from the remainder, and is missing for the manual phase', async (t) => {
   const ctx = phaseConsumptionCtx({
     meter: [
-      { ts: PHASE_START, by_meter_power_w: { ccm: 5000000 } },
-      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { ccm: 5000000 } }
+      { ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } },
+      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { 'site-pm': 5000000 } }
     ],
     manual: [
       { ts: PHASE_START, totalConsumptionMWh: 1 },
@@ -5970,13 +6153,38 @@ test('getConsumption - an hour without a manual entry is missing, not zero', asy
   const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1d' }
 
   const remainder = await getConsumption(ctx, { query: { ...query, phase: 'phase1' } })
-  t.is(remainder.log[0].consumptionMWh, 4, 'the unlogged hour is not counted as the full meter')
-  t.is(remainder.log[0].powerW, 4000000, 'nor averaged in as zero')
-  t.is(remainder.summary.missingHours, 1)
+  t.is(remainder.log[0].consumptionMWh, 9, 'the unlogged hour is the full meter')
+  t.is(remainder.log[0].powerW, 4500000)
+  t.is(remainder.summary.missingHours, 0)
+  t.is(remainder.summary.manualMissingHours, 1, 'the zero-filled hour is surfaced')
+
+  const hourly = await getConsumption(ctx, { query: { ...query, interval: '1h', phase: 'phase1' } })
+  t.alike(hourly.log.map(e => e.consumptionMWh), [4, 5])
+  t.ok(hourly.log.every(e => !('manualMissing' in e)), 'the row flag is not served')
 
   const manual = await getConsumption(ctx, { query: { ...query, phase: 'phase1_5' } })
   t.is(manual.summary.totalConsumptionMWh, 1)
   t.is(manual.summary.missingHours, 1)
+  t.is(manual.summary.manualMissingHours, undefined, 'only a remainder phase carries the count')
+})
+
+test('getConsumption - a remainder hour without a meter value is still missing', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    meter: [
+      { ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } }
+    ],
+    manual: [
+      { ts: PHASE_START, totalConsumptionMWh: 1 },
+      { ts: PHASE_START + PHASE_HOUR_MS, totalConsumptionMWh: 1 }
+    ]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1' }
+  })
+  t.alike(res.log.map(e => e.consumptionMWh), [4])
+  t.is(res.summary.missingHours, 1)
+  t.is(res.summary.manualMissingHours, 0)
 })
 
 test('getConsumption - phase rejects groupBy, byMeter and racks, and needs a usable source', async (t) => {
@@ -5994,11 +6202,271 @@ test('getConsumption - phase rejects groupBy, byMeter and racks, and needs a usa
   await t.exception(() => getConsumption(unconfigured, { query }), /ERR_PHASE_CONSUMPTION_REQUIRES_CENTRAL_DCS/)
 })
 
-test('getConsumption/getDowntime - total stays the site view, downtime still rejects a phase', async (t) => {
+const PHASE_DAY_MS = 24 * PHASE_HOUR_MS
+
+// Two stat-1d rows of miner telemetry for the grouped consumption tests.
+function groupedConsumptionRows (aggrField, groups) {
+  return [
+    { ts: PHASE_START, [aggrField]: groups },
+    { ts: PHASE_START + PHASE_DAY_MS, [aggrField]: groups }
+  ]
+}
+
+test('getConsumption - groupBy miner injects the manual phase group from its logged hours', async (t) => {
+  const reads = []
+  const ctx = phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('power_w_type_group_sum_aggr', { 'miner-wm-m63': 4000000 }),
+    // Day 1 has two logged hours; day 2 has none
+    manual: [
+      { ts: PHASE_START + 3 * PHASE_HOUR_MS, totalConsumptionMWh: 0.9 },
+      { ts: PHASE_START + 4 * PHASE_HOUR_MS, totalConsumptionMWh: 0.7 }
+    ],
+    onCall: (method, payload) => { if (method === 'getHistoricalLogs') reads.push(payload) }
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START + 6 * PHASE_HOUR_MS, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  })
+
+  t.is(res.log[0].powerW['miner-wm-m63'], 4000000, 'telemetry groups untouched')
+  t.is(res.log[0].powerW.HBM, 800000, 'mean of the logged hours, as average W')
+  t.ok(Math.abs(res.log[0].consumptionMWh.HBM - 1.6) < 1e-9, 'the MWh actually logged, not 0.8 MW over 24 h')
+  t.is(res.log[0].consumptionMWh['miner-wm-m63'], (4000000 * 24) / 1000000, 'telemetry MWh untouched')
+  t.absent(res.log[1].powerW.HBM, 'a day without logged hours gets no key, not a zero')
+  t.is(res.summary.groupedBy.HBM.avgPowerW, 800000, 'the summary lists the phase group')
+  t.ok(Math.abs(res.summary.groupedBy.HBM.totalConsumptionMWh - 1.6) < 1e-9, 'its total is the logged MWh')
+  t.is(res.summary.groupedBy['miner-wm-m63'].totalConsumptionMWh, (2 * 4000000 * 24) / 1000000)
+  t.ok(Math.abs(res.summary.totalConsumptionMWh - (192 + 1.6)) < 1e-9, 'the site total adds the logged MWh')
+  t.is(reads.length, 1, 'one manual read for the whole range')
+  t.is(reads[0].start, PHASE_START, 'the first row is read from its UTC midnight, before start')
+  t.is(reads[0].end, PHASE_START + 2 * PHASE_DAY_MS - 1)
+})
+
+test('getConsumption - groupBy miner gives each UTC-midnight row the manual hours of its local day', async (t) => {
+  // America/Campo_Grande (UTC-4): local days start at 04:00Z. A 1-3 Aug local request
+  // starts after the 1 Aug 00:00Z row, so the ork returns the 2, 3 and 4 Aug 00:00Z
+  // snapshots - local 1, 2 and 3 Aug at 20:00.
+  const AUG_1_LOCAL = Date.UTC(2026, 7, 1, 4)
+  const rows = [1, 2, 3].map((d) => ({
+    ts: Date.UTC(2026, 7, 1 + d),
+    power_w_type_group_sum_aggr: { 'miner-wm-m63': 4000000 }
+  }))
+  const reads = []
+  const ctx = phaseConsumptionCtx({
+    hashrate: rows,
+    manual: [
+      { ts: AUG_1_LOCAL, totalConsumptionMWh: 0.5 }, // local 1 Aug 00:00
+      { ts: AUG_1_LOCAL + PHASE_DAY_MS + 23 * PHASE_HOUR_MS, totalConsumptionMWh: 0.3 } // local 2 Aug 23:00
+    ],
+    onCall: (method, payload) => { if (method === 'getHistoricalLogs') reads.push(payload) }
+  })
+  ctx.conf.featureConfig.lockedTimezone = 'America/Campo_Grande'
+
+  const res = await getConsumption(ctx, {
+    query: { start: AUG_1_LOCAL, end: AUG_1_LOCAL + 3 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  })
+
+  t.is(res.log[0].consumptionMWh.HBM, 0.5, 'local 1 Aug 00:00 lands on the row the UI shows as 1 Aug')
+  t.is(res.log[1].consumptionMWh.HBM, 0.3, 'local 2 Aug 23:00 (03:00Z on 3 Aug) stays on 2 Aug')
+  t.absent(res.log[2].powerW.HBM)
+  t.ok(Math.abs(res.summary.groupedBy.HBM.totalConsumptionMWh - 0.8) < 1e-9, 'every logged hour is counted once')
+  t.is(reads[0].start, AUG_1_LOCAL, 'manual hours are read from the first local day')
+  t.is(reads[0].end, AUG_1_LOCAL + 3 * PHASE_DAY_MS - 1, 'through the last local day')
+})
+
+test('getConsumption - groupBy container puts the local-day manual hours under acme-container', async (t) => {
+  // Same UTC-4 case as the miner view: rows at 2-4 Aug 00:00Z are local 1-3 Aug.
+  const AUG_1_LOCAL = Date.UTC(2026, 7, 1, 4)
+  const rows = [1, 2, 3].map((d) => ({
+    ts: Date.UTC(2026, 7, 1 + d),
+    power_w_container_group_sum_aggr: { 'group-1': 500000 }
+  }))
+  const ctx = phaseConsumptionCtx({
+    hashrate: rows,
+    manual: [{ ts: AUG_1_LOCAL, totalConsumptionMWh: 0.5 }]
+  })
+  ctx.conf.featureConfig.lockedTimezone = 'America/Campo_Grande'
+
+  const res = await getConsumption(ctx, {
+    query: { start: AUG_1_LOCAL, end: AUG_1_LOCAL + 3 * PHASE_DAY_MS - 1, groupBy: 'container' }
+  })
+
+  t.is(res.log[0].powerW['group-1'], 500000, 'telemetry containers untouched')
+  t.is(res.log[0].consumptionMWh['acme-container'], 0.5, 'local 1 Aug 00:00 lands on the 1 Aug row')
+  t.is(res.log[0].powerW['acme-container'], 500000)
+  t.absent(res.log[0].powerW.HBM, 'only the container key')
+  t.is(res.summary.groupedBy['acme-container'].totalConsumptionMWh, 0.5)
+})
+
+test('getConsumption - groupBy container injects the container group, phase=total too', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('power_w_container_group_sum_aggr', { 'group-1': 500000 }),
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1.2 }]
+  })
+  const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'container' }
+
+  const res = await getConsumption(ctx, { query })
+  t.is(res.log[0].powerW['acme-container'], 1200000)
+  t.absent(res.log[0].powerW.HBM, 'only the key for this groupBy')
+
+  const total = await getConsumption(ctx, { query: { ...query, phase: 'total' } })
+  t.is(total.log[0].powerW['acme-container'], 1200000, 'Total tab lists the phase group too')
+})
+
+test('getConsumption - groupBy never overwrites a telemetry key with the phase group', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('power_w_type_group_sum_aggr', { HBM: 3000000 }),
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  })
+
+  t.is(res.log[0].powerW.HBM, 3000000)
+})
+
+test('getConsumption - groupBy is untouched without central DCS, phases, a manual phase or for racks', async (t) => {
+  const rows = groupedConsumptionRows('power_w_type_group_sum_aggr', { 'miner-wm-m63': 4000000 })
+  const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  let manualReads = 0
+  const jRequest = async (key, method) => {
+    if (method === 'getHistoricalLogs') {
+      manualReads++
+      return [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+    }
+    return method === 'tailLog' ? rows : []
+  }
+  const keysOf = (res) => Object.keys(res.log[0].powerW)
+
+  const noDcs = await getConsumption(phaseCtx(jRequest), { query })
+  t.alike(keysOf(noDcs), ['miner-wm-m63'], 'the manual store lives on the DCS worker')
+
+  const noPhases = await getConsumption(phaseCtx(jRequest, { centralDCSSetup: { enabled: true } }), { query })
+  t.alike(keysOf(noPhases), ['miner-wm-m63'])
+
+  const remainderOnly = {
+    ...PHASE_DCS_FEATURE,
+    phases: PHASE_DCS_FEATURE.phases.filter(p => p.id !== 'phase1_5')
+  }
+  const noManual = await getConsumption(phaseCtx(jRequest, remainderOnly), { query })
+  t.alike(keysOf(noManual), ['miner-wm-m63'], 'a remainder phase is inside the telemetry already')
+
+  const rackRows = groupedConsumptionRows('power_w_pdu_rack_group_sum_aggr', { r1: 1000000 })
+  const racks = await getConsumption(
+    phaseCtx(async (key, method) => (method === 'tailLog' ? rackRows : []), PHASE_DCS_FEATURE),
+    { query: { ...query, groupBy: 'rack' } }
+  )
+  t.alike(keysOf(racks), ['r1'])
+  t.is(manualReads, 0, 'the manual store is not read when nothing is injected')
+})
+
+test('getEfficiency - groupBy miner adds the pool-only phase group as its own daily efficiency', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('efficiency_w_ths_type_group_avg_aggr', { 'miner-wm-m63': 20 }),
+    // Day 1 has a logged hour (and the 50 TH/s pool samples); day 2 has neither
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 0.87 }]
+  })
+  const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1 }
+
+  const res = await getEfficiency(ctx, { query: { ...query, groupBy: 'miner' } })
+
+  t.is(res.log[0].efficiencyWThs['miner-wm-m63'], 20, 'miner-reported groups untouched')
+  t.is(res.log[0].efficiencyWThs.HBM, 870000 / 50, 'phase consumption over its pool hashrate')
+  t.absent(res.log[1].efficiencyWThs.HBM, 'a day without consumption gets no key, not a zero')
+  t.is(res.summary.groupedBy.HBM.avgEfficiencyWThs, 870000 / 50, 'the summary lists the phase group')
+  t.is(res.summary.groupedBy['miner-wm-m63'].avgEfficiencyWThs, 20)
+
+  const phase = await getEfficiency(ctx, { query: { ...query, interval: '1d', phase: 'phase1_5' } })
+  t.is(res.log[0].efficiencyWThs.HBM, phase.log[0].efficiencyWThs, 'matches the Phase 1.5 view of that day')
+})
+
+test('getEfficiency - groupBy container adds acme-container, phase=total too, never over telemetry', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('efficiency_w_ths_container_group_avg_aggr', { 'group-1': 22 }),
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+  })
+  const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'container' }
+
+  const res = await getEfficiency(ctx, { query })
+  t.is(res.log[0].efficiencyWThs['group-1'], 22, 'telemetry containers untouched')
+  t.is(res.log[0].efficiencyWThs['acme-container'], 1000000 / 50)
+  t.absent(res.log[0].efficiencyWThs.HBM, 'only the key for this groupBy')
+
+  const total = await getEfficiency(ctx, { query: { ...query, phase: 'total' } })
+  t.is(total.log[0].efficiencyWThs['acme-container'], 1000000 / 50, 'Total tab lists the phase group too')
+
+  const phase1 = await getEfficiency(ctx, { query: { ...query, phase: 'phase1' } })
+  t.absent(phase1.log[0].efficiencyWThs['acme-container'], 'a concrete phase is not given the group')
+
+  const collision = await getEfficiency(phaseConsumptionCtx({
+    hashrate: groupedConsumptionRows('efficiency_w_ths_type_group_avg_aggr', { HBM: 30 }),
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+  }), { query: { ...query, groupBy: 'miner' } })
+  t.is(collision.log[0].efficiencyWThs.HBM, 30, 'a telemetry key is never overwritten')
+})
+
+test('getEfficiency - groupBy gives each UTC-midnight row the efficiency of its local day', async (t) => {
+  // America/Campo_Grande (UTC-4): the 2-4 Aug 00:00Z rows are local 1-3 Aug.
+  const AUG_1_LOCAL = Date.UTC(2026, 7, 1, 4)
+  const rows = [1, 2, 3].map((d) => ({
+    ts: Date.UTC(2026, 7, 1 + d),
+    efficiency_w_ths_type_group_avg_aggr: { 'miner-wm-m63': 20 }
+  }))
+  const ctx = phaseCtx(async (key, method, payload) => {
+    if (method === 'getHistoricalLogs') return [{ ts: AUG_1_LOCAL, totalConsumptionMWh: 0.5 }]
+    if (method === 'tailLog') return payload.type === 'miner' ? rows : []
+    if (method === 'getWrkExtData') {
+      return [{ hashrateHistory: [{ ts: AUG_1_LOCAL, poolType: 'ocean', username: 'addr2', hashrate: 5e13 }] }]
+    }
+    return []
+  }, { ...PHASE_DCS_FEATURE, lockedTimezone: 'America/Campo_Grande' })
+
+  const res = await getEfficiency(ctx, {
+    query: { start: AUG_1_LOCAL, end: AUG_1_LOCAL + 3 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  })
+
+  t.is(res.log[0].efficiencyWThs.HBM, 500000 / 50, 'local 1 Aug lands on the row the UI shows as 1 Aug')
+  t.absent(res.log[1].efficiencyWThs.HBM)
+  t.absent(res.log[2].efficiencyWThs.HBM)
+})
+
+test('getEfficiency - groupBy is untouched without central DCS, phases or for racks', async (t) => {
+  const rows = groupedConsumptionRows('efficiency_w_ths_type_group_avg_aggr', { 'miner-wm-m63': 20 })
+  const query = { start: PHASE_START, end: PHASE_START + 2 * PHASE_DAY_MS - 1, groupBy: 'miner' }
+  let manualReads = 0
+  const jRequest = async (key, method) => {
+    if (method === 'getHistoricalLogs') {
+      manualReads++
+      return [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+    }
+    if (method === 'getWrkExtData') return [{ hashrateHistory: phaseHistorySamples() }]
+    return method === 'tailLog' ? rows : []
+  }
+  const keysOf = (res) => Object.keys(res.log[0].efficiencyWThs)
+
+  const noDcs = await getEfficiency(phaseCtx(jRequest), { query })
+  t.alike(keysOf(noDcs), ['miner-wm-m63'], 'the phase consumption needs central DCS')
+
+  const noPhases = await getEfficiency(phaseCtx(jRequest, { centralDCSSetup: { enabled: true } }), { query })
+  t.alike(keysOf(noPhases), ['miner-wm-m63'])
+
+  const rackRows = groupedConsumptionRows('efficiency_w_ths_pdu_rack_group_avg_aggr', { r1: 25 })
+  const racks = await getEfficiency(
+    phaseCtx(async (key, method) => (method === 'tailLog' ? rackRows : []), PHASE_DCS_FEATURE),
+    { query: { ...query, groupBy: 'rack' } }
+  )
+  t.alike(keysOf(racks), ['r1'])
+  t.is(manualReads, 0, 'the manual store is not read when nothing is injected')
+})
+
+test('getConsumption/getDowntime - total stays the site view, a phase needs its consumption source', async (t) => {
   const ctx = phaseCtx(async () => [])
   const query = { start: PHASE_START, end: PHASE_START + PHASE_HOUR_MS, phase: 'phase1_5' }
 
-  await t.exception(() => getDowntime(ctx, { query: { ...query, interval: '1h' } }), /ERR_PHASE_NOT_SUPPORTED/)
+  // Phase downtime rides the phase consumption series, so it fails the same
+  // way consumption does on a site without central DCS.
+  await t.exception(() => getDowntime(ctx, { query: { ...query, interval: '1h' } }), /ERR_PHASE_CONSUMPTION_REQUIRES_CENTRAL_DCS/)
 
   const total = await getConsumption(ctx, { query: { ...query, phase: 'total' } })
   t.ok(total.log, 'phase=total passes through as the site view')
@@ -6029,4 +6497,525 @@ test('getHashrate - synthetic group never overwrites a colliding telemetry key',
   })
 
   t.is(res.log[0].hashrateMhs['miner-wm-m63'], 2e11, 'telemetry value wins on a key collision')
+})
+
+// --- interval=1d: day rows are cached month by month --------------------------
+
+const OCT_1_LOCAL = Date.UTC(2026, 9, 1, 3)
+
+test('getHashrate 1d - day rows of a completed month are served from cache', async (t) => {
+  const spans = []
+  const ctx = monthlyCtx((payload) => { if (payload.start) spans.push([payload.start, payload.end]) })
+  ctx.conf.featureConfig.lockedTimezone = MONTHLY_TZ
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const first = await getHashrate(ctx, { query })
+  const firstSpans = spans.length
+  const second = await getHashrate(ctx, { query })
+
+  t.is(first.log.length, 31, 'one row per local day of August')
+  t.is(first.log[0].ts, AUG_1_LOCAL, 'stamped at the local day start')
+  t.is(first.log[0].hashrateMhs, 1000, 'mean over the day')
+  t.is(first.totalCount, 31)
+  t.ok(firstSpans > 0, 'the first request queries the store')
+  t.is(spans.length, firstSpans, 'the second asks the store for nothing at all')
+  t.alike(second.log, first.log, 'and returns the same rows')
+  t.alike(second.summary, first.summary)
+  t.pass()
+})
+
+test('getHashrate 1d - only the partial edge month is refetched on a repeat request', async (t) => {
+  const spans = []
+  const ctx = monthlyCtx((payload) => { if (payload.start) spans.push([payload.start, payload.end]) })
+  ctx.conf.featureConfig.lockedTimezone = MONTHLY_TZ
+  const AUG_15_LOCAL = Date.UTC(2026, 7, 15, 3)
+  const query = { start: AUG_15_LOCAL, end: OCT_1_LOCAL - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const first = await getHashrate(ctx, { query })
+  const second = await getHashrate(ctx, { query })
+
+  t.is(first.log.length, 17 + 30, 'Aug 15-31 plus all of September')
+  t.alike(spans[0], [AUG_15_LOCAL, OCT_1_LOCAL - 1], 'the first request scans the whole window')
+  t.alike(spans[1], [AUG_15_LOCAL, SEP_1_LOCAL - 1], 'the repeat scans only the August slice it may not cache')
+  t.is(spans.length, 2)
+  t.alike(second.log, first.log)
+  t.pass()
+})
+
+test('getHashrate 1d - overwriteCache skips the cached months and stores the fresh rows', async (t) => {
+  const spans = []
+  const ctx = monthlyCtx((payload) => { if (payload.start) spans.push([payload.start, payload.end]) })
+  ctx.conf.featureConfig.lockedTimezone = MONTHLY_TZ
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  await getHashrate(ctx, { query })
+  const afterFirst = spans.length
+  await getHashrate(ctx, { query: { ...query, overwriteCache: true } })
+  const afterRefresh = spans.length
+  await getHashrate(ctx, { query })
+
+  t.ok(afterRefresh > afterFirst, 'overwriteCache queries the store again')
+  t.is(spans.length, afterRefresh, 'the request after it is served from the refreshed cache')
+  t.pass()
+})
+
+test('getHashrate 1d - the running month is never cached', async (t) => {
+  const spans = []
+  const now = Date.now()
+  const monthStart = new Date(now)
+  monthStart.setUTCDate(1)
+  monthStart.setUTCHours(0, 0, 0, 0)
+  const ctx = monthlyCtx((payload) => { if (payload.start) spans.push(payload.start) })
+  const query = { start: monthStart.getTime(), end: now, interval: '1d' }
+
+  dailyHashesCache.clear()
+  await getHashrate(ctx, { query })
+  const afterFirst = spans.length
+  await getHashrate(ctx, { query })
+
+  t.ok(spans.length > afterFirst, 'the month still gaining days is recomputed every time')
+  t.is(dailyHashesCache.size, 0, 'and nothing about it is retained')
+  t.pass()
+})
+
+test('getHashrate 1d - a silent completed month stops widening the query span', async (t) => {
+  const spans = []
+  // Data exists only from August; July is silent but completed.
+  const ctx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }], featureConfig: { lockedTimezone: MONTHLY_TZ } },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        if (method === 'getWrkExtData') return [{ hashrateHistory: [] }]
+        spans.push([payload.start, payload.end])
+        const out = []
+        for (let ts = Math.max(payload.start, AUG_1_LOCAL); ts < payload.end; ts += HOUR) {
+          out.push({ ts, hashrate_mhs_5m_sum_aggr: 1000 })
+        }
+        return out
+      }
+    }
+  })
+  const query = { start: Date.UTC(2026, 6, 1, 3), end: SEP_1_LOCAL - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const first = await getHashrate(ctx, { query })
+  await getHashrate(ctx, { query })
+
+  t.is(first.log.length, 31, 'July produces no zero-filled day rows')
+  t.is(spans.length, 1, 'the second request queries nothing: both months are settled')
+  t.is(dailyHashesCache.size, 2, 'the silent month is remembered as empty, alongside the one with data')
+  t.pass()
+})
+
+test('getHashrate 1d - pool day rows are cached with their month', async (t) => {
+  let extCalls = 0
+  const ctx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }], featureConfig: { lockedTimezone: MONTHLY_TZ } },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        if (method === 'getWrkExtData') {
+          extCalls++
+          const samples = []
+          for (let ts = AUG_1_LOCAL; ts < SEP_1_LOCAL; ts += HOUR) {
+            samples.push({ poolType: 'f2pool', username: 'account-a', ts: ts + 60000, hashrate: 500e6 })
+          }
+          return [{ hashrateHistory: samples }]
+        }
+        const out = []
+        for (let ts = payload.start; ts < payload.end; ts += HOUR) {
+          out.push({ ts, hashrate_mhs_5m_sum_aggr: 1000, nominal_hashrate_mhs_sum_aggr: 2000 })
+        }
+        return out
+      }
+    }
+  })
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL - 1, interval: '1d', pool: true, nominal: true }
+
+  dailyHashesCache.clear()
+  const first = await getHashrate(ctx, { query })
+  const callsAfterFirst = extCalls
+  const second = await getHashrate(ctx, { query })
+
+  t.is(first.log[0].poolHashrateMhs, 500, 'each day carries its pool pairing')
+  t.is(first.log[0].nominalHashrateMhs, 2000, 'and the nominal it was measured against')
+  t.is(first.summary.avgPoolHashrateMhs, 500)
+  t.ok(callsAfterFirst > 0, 'the first request reads the pool history')
+  t.is(extCalls, callsAfterFirst, 'the cached month re-serves the pool series too')
+  t.alike(second.summary, first.summary)
+  t.pass()
+})
+
+test('getHashrate 1d - a scoped month is not answered with another scope', async (t) => {
+  const ctx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }], featureConfig: { lockedTimezone: MONTHLY_TZ } },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        if (method === 'getWrkExtData') return [{ hashrateHistory: [] }]
+        const out = []
+        for (let ts = payload.start; ts < payload.end; ts += HOUR) {
+          out.push({
+            ts,
+            hashrate_mhs_5m_sum_aggr: 1000,
+            hashrate_mhs_5m_container_group_sum_aggr: { 'container-A': 100, 'container-B': 200 }
+          })
+        }
+        return out
+      }
+    }
+  })
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const siteWide = await getHashrate(ctx, { query })
+  const containerA = await getHashrate(ctx, { query: { ...query, container: 'container-A' } })
+  const containerB = await getHashrate(ctx, { query: { ...query, container: 'container-B' } })
+
+  t.is(siteWide.log[0].hashrateMhs, 1000, 'the site-wide day')
+  t.is(containerA.log[0].hashrateMhs, 100, 'a container gets its own numbers, not the cached site-wide ones')
+  t.is(containerB.log[0].hashrateMhs, 200, 'and so does the next one')
+  t.pass()
+})
+
+test('getHashrate 1d - a pool-only phase month is cached under its own key', async (t) => {
+  let extCalls = 0
+  const SEP_1_UTC = Date.UTC(2026, 8, 1)
+  const OCT_1_UTC = Date.UTC(2026, 9, 1)
+  const ctx = phaseCtx(async (key, method, payload) => {
+    if (method === 'getWrkExtData') {
+      extCalls++
+      const samples = []
+      for (let ts = SEP_1_UTC; ts < OCT_1_UTC; ts += HOUR) {
+        samples.push({ poolType: 'ocean', username: 'addr2', ts: ts + 60000, hashrate: 5e13 })
+      }
+      return [{ hashrateHistory: samples }]
+    }
+    const out = []
+    for (let ts = payload.start; ts < payload.end; ts += HOUR) {
+      out.push({ ts, hashrate_mhs_5m_sum_aggr: 1000 })
+    }
+    return out
+  })
+  const query = { start: SEP_1_UTC, end: OCT_1_UTC - 1, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const phase = await getHashrate(ctx, { query: { ...query, phase: 'phase1_5' } })
+  const callsAfterPhase = extCalls
+  const phaseAgain = await getHashrate(ctx, { query: { ...query, phase: 'phase1_5' } })
+  const site = await getHashrate(ctx, { query })
+
+  t.is(phase.log.length, 30, 'a September of pool-only days')
+  t.is(phase.log[0].hashrateMhs, 5e13 / 1e6, 'built from the phase account samples')
+  t.is(extCalls, callsAfterPhase, 'the repeat phase request reads no pool history')
+  t.alike(phaseAgain.log, phase.log)
+  t.is(site.log[0].hashrateMhs, 1000, 'the site view is telemetry, never the cached phase rows')
+  t.pass()
+})
+
+// --- phase consumption: hourly rows cached month by month ---------------------
+
+const CONS_SEP_1 = Date.UTC(2026, 8, 1)
+const CONS_OCT_1 = Date.UTC(2026, 9, 1)
+
+// A full September of meter and manual hours, with per-method call counting.
+function septemberPhaseConsumptionCtx (onCall) {
+  const meter = []
+  const manual = []
+  for (let ts = CONS_SEP_1; ts < CONS_OCT_1; ts += PHASE_HOUR_MS) {
+    meter.push({ ts, by_meter_power_w: { 'site-pm': 5000000 } })
+    manual.push({ ts, totalConsumptionMWh: 1 })
+  }
+  return phaseConsumptionCtx({ meter, manual, onCall })
+}
+
+test('getConsumption - a completed month of phase hours is served from cache', async (t) => {
+  const calls = []
+  const ctx = septemberPhaseConsumptionCtx((method) => calls.push(method))
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' }
+
+  clearPhaseHourlyCache()
+  const first = await getConsumption(ctx, { query })
+  const callsAfterFirst = calls.length
+  const second = await getConsumption(ctx, { query })
+
+  t.is(first.log.length, 30, 'one row per September day')
+  t.is(first.log[0].consumptionMWh, 96, '24 hours of meter 5 MW minus manual 1 MWh')
+  t.is(first.summary.missingHours, 0)
+  t.ok(callsAfterFirst > 0, 'the first request reads the meter and the manual log')
+  t.is(calls.length, callsAfterFirst, 'the second reads no store at all')
+  t.alike(second, first)
+  t.pass()
+})
+
+test('getConsumption - a slice of a cached phase month reads no store', async (t) => {
+  const calls = []
+  const ctx = septemberPhaseConsumptionCtx((method) => calls.push(method))
+  const DAY = 24 * PHASE_HOUR_MS
+
+  clearPhaseHourlyCache()
+  await getConsumption(ctx, { query: { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' } })
+  const callsAfterFull = calls.length
+  const slice = await getConsumption(ctx, {
+    query: { start: CONS_SEP_1 + 10 * DAY, end: CONS_SEP_1 + 12 * DAY - 1, interval: '1h', phase: 'phase1' }
+  })
+
+  t.is(calls.length, callsAfterFull, 'hourly rows slice cleanly out of the cached month')
+  t.is(slice.log.length, 48, 'exactly the two requested days of hours')
+  t.is(slice.summary.missingHours, 0, 'missing hours are counted over the slice, not the month')
+  t.pass()
+})
+
+test('getConsumption - each phase source is cached under its own key', async (t) => {
+  const ctx = septemberPhaseConsumptionCtx()
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d' }
+
+  clearPhaseHourlyCache()
+  const remainder = await getConsumption(ctx, { query: { ...query, phase: 'phase1' } })
+  const manual = await getConsumption(ctx, { query: { ...query, phase: 'phase1_5' } })
+
+  t.is(remainder.log[0].consumptionMWh, 96, 'the remainder phase is meter minus manual')
+  t.is(manual.log[0].consumptionMWh, 24, 'the manual phase is never answered with the remainder rows')
+  t.pass()
+})
+
+test('getConsumption - concurrent phase requests share one month fetch', async (t) => {
+  const calls = []
+  const ctx = septemberPhaseConsumptionCtx((method) => calls.push(method))
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' }
+
+  clearPhaseHourlyCache()
+  const [a, b] = await Promise.all([
+    getConsumption(ctx, { query }),
+    getConsumption(ctx, { query })
+  ])
+
+  t.is(calls.filter((m) => m === 'getHistoricalLogs').length, 1, 'one manual-log read for the burst')
+  t.is(calls.filter((m) => m === 'tailLog').length, 1, 'one meter read for the burst')
+  t.alike(b, a)
+  t.pass()
+})
+
+test('getConsumption - clearing the phase cache forces a fresh read', async (t) => {
+  const calls = []
+  const ctx = septemberPhaseConsumptionCtx((method) => calls.push(method))
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' }
+
+  clearPhaseHourlyCache()
+  await getConsumption(ctx, { query })
+  const callsAfterFirst = calls.length
+  // What saveEnergyConsumption does once a manual entry lands.
+  clearPhaseHourlyCache()
+  await getConsumption(ctx, { query })
+
+  t.ok(calls.length > callsAfterFirst, 'the edited month is recomputed, not served stale')
+  t.pass()
+})
+
+// --- boundary-aligned windows and cache races ---------------------------------
+
+// Hour-grid buckets only, like the real store: a span starting off-grid must not
+// invent a bucket at its raw start.
+function alignedMonthlyCtx (onRequest = () => {}) {
+  return withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }], featureConfig: { lockedTimezone: MONTHLY_TZ } },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        onRequest(payload)
+        if (method === 'getWrkExtData') return [{ hashrateHistory: [] }]
+        const out = []
+        for (let ts = Math.ceil(payload.start / HOUR) * HOUR; ts < payload.end; ts += HOUR) {
+          out.push({ ts, hashrate_mhs_5m_sum_aggr: 1000 })
+        }
+        return out
+      }
+    }
+  })
+}
+
+test('getHashrate 1d - a window ending exactly on a month boundary never throws', async (t) => {
+  const ctx = alignedMonthlyCtx()
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL, interval: '1d' }
+
+  dailyHashesCache.clear()
+  const cold = await getHashrate(ctx, { query })
+  const warm = await getHashrate(ctx, { query })
+
+  t.is(cold.log.length, 31, 'the zero-width edge month contributes no phantom day')
+  t.alike(warm.log, cold.log, 'the cached repeat answers identically instead of rejecting the edge span')
+  t.pass()
+})
+
+test('getHashrate 1M - a window ending exactly on a month boundary never throws', async (t) => {
+  const ctx = alignedMonthlyCtx()
+  const query = { start: AUG_1_LOCAL, end: SEP_1_LOCAL, interval: '1M', timezone: MONTHLY_TZ }
+
+  monthlyHashesCache.clear()
+  const cold = await getHashrate(ctx, { query })
+  const warm = await getHashrate(ctx, { query })
+
+  t.is(cold.log.length, 1, 'one August row; the zero-width September is empty')
+  t.alike(warm.log, cold.log)
+  t.pass()
+})
+
+test('getConsumption - a phase window ending exactly on a month boundary never throws', async (t) => {
+  const ctx = septemberPhaseConsumptionCtx()
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1, interval: '1d', phase: 'phase1' }
+
+  clearPhaseHourlyCache()
+  const cold = await getConsumption(ctx, { query })
+  const warm = await getConsumption(ctx, { query })
+
+  t.is(cold.log.length, 30, 'no phantom October day')
+  t.is(cold.summary.missingHours, 1, 'the single boundary hour has no data and counts as missing')
+  t.alike(warm, cold)
+  t.pass()
+})
+
+test('getConsumption - a cold multi-month phase window reads each source once', async (t) => {
+  const calls = []
+  const JUL_1 = Date.UTC(2026, 6, 1)
+  const meter = []
+  const manual = []
+  for (let ts = JUL_1; ts < CONS_OCT_1; ts += PHASE_HOUR_MS) {
+    meter.push({ ts, by_meter_power_w: { 'site-pm': 5000000 } })
+    manual.push({ ts, totalConsumptionMWh: 1 })
+  }
+  const ctx = phaseConsumptionCtx({ meter, manual, onCall: (method) => calls.push(method) })
+
+  clearPhaseHourlyCache()
+  const res = await getConsumption(ctx, { query: { start: JUL_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' } })
+
+  t.is(res.log.length, 92, 'July through September')
+  t.is(calls.filter((m) => m === 'tailLog').length, 1, 'adjacent cold months are one meter scan, not three')
+  t.is(calls.filter((m) => m === 'getHistoricalLogs').length, 1, 'and one manual-log read')
+  t.is(phaseHourlyCache.size, 3, 'while every month is still stored on its own')
+  t.pass()
+})
+
+test('getConsumption - a write landing mid-fetch is not masked by the fetch re-storing', async (t) => {
+  let gate
+  const gatePromise = new Promise((resolve) => { gate = resolve })
+  let manualReads = 0
+  const manual = []
+  const meter = []
+  for (let ts = CONS_SEP_1; ts < CONS_OCT_1; ts += PHASE_HOUR_MS) {
+    meter.push({ ts, by_meter_power_w: { 'site-pm': 5000000 } })
+    manual.push({ ts, totalConsumptionMWh: 1 })
+  }
+  const ctx = phaseConsumptionCtx({
+    meter,
+    historicalLogs: async () => {
+      manualReads++
+      await gatePromise
+      return manual
+    }
+  })
+  const query = { start: CONS_SEP_1, end: CONS_OCT_1 - 1, interval: '1d', phase: 'phase1' }
+
+  clearPhaseHourlyCache()
+  const pending = getConsumption(ctx, { query })
+  // A manual entry lands while the month is still being fetched; a second
+  // request arrives after the write.
+  clearPhaseHourlyCache()
+  const postWrite = getConsumption(ctx, { query })
+  gate()
+  const res = await pending
+  await postWrite
+
+  t.is(res.log.length, 30, 'the in-flight request is still answered from what it read')
+  t.is(manualReads, 2, 'the post-write request reads fresh instead of riding the pre-write fetch')
+  t.is(phaseHourlyCache.size, 1, 'only the post-write rows are stored over the invalidation')
+  t.pass()
+})
+
+// ==================== Phase Downtime Tests ====================
+
+// Manual log, by-meter rollup and global config for the phase downtime tests;
+// `meter` doubles as the site tail-log rows for phase=total.
+function phaseDowntimeCtx ({ manual = [], meter = [], globalConfig } = {}) {
+  return phaseCtx(async (key, method, payload) => {
+    if (method === 'getGlobalConfig') {
+      return globalConfig ?? {
+        nominalPowerAvailability_MW: 10,
+        phaseNominals: { phase1: { nominalPower_MW: 10 }, phase1_5: { nominalPower_MW: 1.2 } }
+      }
+    }
+    if (method === 'getHistoricalLogs') return manual
+    if (method === 'tailLog') return meter
+    return []
+  }, PHASE_DCS_FEATURE)
+}
+
+test('getDowntime - a phase runs the site formula over its own series and nominal, rate only', async (t) => {
+  const H = PHASE_HOUR_MS
+  const ctx = phaseDowntimeCtx({
+    manual: [
+      { ts: PHASE_START, totalConsumptionMWh: 0.6 },
+      { ts: PHASE_START + H, totalConsumptionMWh: 1.2 }
+      // third hour: no entry
+    ]
+  })
+  const query = { start: PHASE_START, end: PHASE_START + 3 * H - 1, phase: 'phase1_5' }
+
+  const res = await getDowntime(ctx, { query: { ...query, interval: '1h' } })
+
+  t.is(res.log.length, 2, 'an uncovered hour is unknown, not 100% downtime')
+  t.is(res.log[0].powerW, 600000)
+  t.is(res.log[0].nominalPowerW, 1200000, 'the phase nominal, not the site one')
+  t.is(res.log[0].downtimeRate, 0.5, '0.6 MW short of the 1.2 MW nominal')
+  t.is(res.log[1].downtimeRate, 0)
+  t.is(res.log[0].curtailmentRate, null, 'the site-level forecast split is not attributed to a phase')
+  t.is(res.log[0].energySoldRate, null)
+  t.is(res.log[0].operationalIssuesRate, null)
+  t.is(res.summary.avgDowntimeRate, 0.25)
+  t.is(res.summary.avgCurtailmentRate, null)
+  t.is(res.summary.nominalPowerW, 1200000)
+  t.is(res.summary.hasForecastData, false)
+
+  const daily = await getDowntime(ctx, { query: { ...query, interval: '1d', timezone: 'UTC' } })
+  t.is(daily.log.length, 1)
+  t.is(daily.log[0].downtimeRate, 0.25, 'the day is the mean of its covered hours')
+  t.is(daily.log[0].curtailmentRate, null)
+})
+
+test('getDowntime - a remainder phase measures its meter minus the manual hours', async (t) => {
+  const ctx = phaseDowntimeCtx({
+    meter: [{ ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } }],
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1 }]
+  })
+
+  const res = await getDowntime(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1' }
+  })
+
+  t.is(res.log[0].powerW, 4000000, '5 MW metered minus the 1 MWh logged')
+  t.is(res.log[0].downtimeRate, 0.6, 'against the phase nominal of 10 MW')
+  t.is(res.log[0].curtailmentRate, null)
+})
+
+test('getDowntime - a phase without a nominal fails loudly', async (t) => {
+  const ctx = phaseDowntimeCtx({
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 0.6 }],
+    globalConfig: { nominalPowerAvailability_MW: 10 }
+  })
+
+  await t.exception(() => getDowntime(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1_5' }
+  }), /ERR_PHASE_NOMINAL_MISSING/)
+})
+
+test('getDowntime - phase=total and no phase serve the site series', async (t) => {
+  const siteRow = { ts: `${PHASE_START}-${PHASE_START + PHASE_HOUR_MS - 1}`, site_power_w: 6000000 }
+  const query = { start: PHASE_START, end: PHASE_START + PHASE_HOUR_MS - 1, interval: '1h' }
+
+  for (const q of [query, { ...query, phase: 'total' }]) {
+    const res = await getDowntime(phaseDowntimeCtx({ meter: [siteRow] }), { query: q })
+    t.is(res.log[0].powerW, 6000000)
+    t.is(res.log[0].nominalPowerW, 10000000, 'the site nominal')
+    t.is(res.log[0].downtimeRate, 0.4)
+    t.is(res.log[0].operationalIssuesRate, 0.4, 'the site keeps its split')
+  }
 })

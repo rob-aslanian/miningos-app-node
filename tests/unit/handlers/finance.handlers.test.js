@@ -22,6 +22,7 @@ const {
   processHourlyRevenues,
   calculateRevenueSummary,
   getRevenueSummary,
+  resolveCapex,
   calculateDetailedRevenueSummary,
   getHashRevenue,
   getPowerCost,
@@ -301,7 +302,7 @@ test('getDailySeries - caches a completed month on ctx and does not refetch it',
   })
 
   const start = Date.UTC(2024, 0, 1)
-  const end = Date.UTC(2024, 1, 1)
+  const end = Date.UTC(2024, 1, 1) - 1
   const first = await getDailySeries(mockCtx, start, end, getConsumption, 'powerW', 'UTC')
   const second = await getDailySeries(mockCtx, start, end, getConsumption, 'powerW', 'UTC')
 
@@ -328,7 +329,7 @@ test('getDailySeries - refresh skips the cached month and stores the fresh rollu
   })
 
   const start = Date.UTC(2024, 0, 1)
-  const end = Date.UTC(2024, 1, 1)
+  const end = Date.UTC(2024, 1, 1) - 1
   const dayTs = Date.UTC(2024, 0, 15)
   await getDailySeries(mockCtx, start, end, getConsumption, 'powerW', 'UTC')
   powerW = 3000000 // a backfill lands after the month was cached
@@ -387,6 +388,97 @@ test('getDailySeries - a different ctx gets its own cache (no cross-request leak
   const ctxB = await getDailySeries(buildCtx(9000000), start, end, getConsumption, 'powerW', 'UTC')
 
   t.not(Object.values(ctxA)[0], Object.values(ctxB)[0], 'a fresh ctx is not served the other ctx\'s cached data')
+  t.pass()
+})
+
+test('getDailySeries - a window ending exactly on a month boundary keeps its last hour, warm or cold', async (t) => {
+  const ctx = {}
+  const spans = []
+  const feb1 = Date.UTC(2024, 1, 1)
+  // hour buckets on the grid only, including the one stamped at the boundary itself
+  const handler = async (c, req) => {
+    spans.push([req.query.start, req.query.end])
+    const log = []
+    for (let ts = Math.ceil(req.query.start / 3600000) * 3600000; ts <= req.query.end; ts += 3600000) {
+      log.push({ ts, powerW: 7 })
+    }
+    return { log }
+  }
+  const jan1 = Date.UTC(2024, 0, 1)
+
+  const cold = await getDailySeries(ctx, jan1, feb1, handler, 'powerW', 'UTC')
+  const warm = await getDailySeries(ctx, jan1, feb1, handler, 'powerW', 'UTC')
+
+  t.is(cold[feb1], 7, 'the boundary hour is a (one-hour) Feb 1 day, as a single-pass fetch reports it')
+  t.alike(warm, cold, 'the warm request answers identically instead of dropping the edge or rejecting it')
+  t.alike(spans[1], [feb1 - 1, feb1], 'only the uncacheable boundary sliver is refetched')
+  t.pass()
+})
+
+test('getDailySeries - concurrent overlapping windows compute each cold month once', async (t) => {
+  const ctx = {}
+  const spans = []
+  const inner = hourlyJanuaryHandler()
+  const handler = async (c, req) => {
+    spans.push([req.query.start, req.query.end])
+    return inner(c, req)
+  }
+  const jan1 = Date.UTC(2024, 0, 1)
+  const feb1 = Date.UTC(2024, 1, 1)
+
+  // The financials tab fires several windows over the same months at once.
+  const [a, b] = await Promise.all([
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC'),
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC')
+  ])
+
+  t.is(spans.length, 1, 'the second caller awaits the in-flight month instead of refetching')
+  t.alike(b, a, 'and receives the same rollup')
+  t.pass()
+})
+
+test('getDailySeries - a concurrent refresh still makes its own handler call', async (t) => {
+  const ctx = {}
+  let calls = 0
+  const inner = hourlyJanuaryHandler()
+  const handler = async (c, req) => {
+    calls++
+    return inner(c, req)
+  }
+  const jan1 = Date.UTC(2024, 0, 1)
+  const feb1 = Date.UTC(2024, 1, 1)
+
+  // getRevenueSummary's phase coverage counts on refresh making exactly one
+  // handler call over the whole span, so it must never ride another request.
+  await Promise.all([
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC', true),
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC', true)
+  ])
+
+  t.is(calls, 2, 'each refresh caller scans for itself')
+  t.pass()
+})
+
+test('getDailySeries - a failed fetch rejects the waiters and is retried next request', async (t) => {
+  const ctx = {}
+  let calls = 0
+  const inner = hourlyJanuaryHandler()
+  const handler = async (c, req) => {
+    calls++
+    if (calls === 1) throw new Error('ERR_STORE_DOWN')
+    return inner(c, req)
+  }
+  const jan1 = Date.UTC(2024, 0, 1)
+  const feb1 = Date.UTC(2024, 1, 1)
+
+  const results = await Promise.allSettled([
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC'),
+    getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC')
+  ])
+
+  t.alike(results.map(r => r.status), ['rejected', 'rejected'], 'the waiter fails with the fetcher, not silently empty')
+  const after = await getDailySeries(ctx, jan1, feb1 - 1, handler, 'powerW', 'UTC')
+  t.is(Object.keys(after).length, 31, 'the failed month is not poisoned: the next request fetches it')
   t.pass()
 })
 
@@ -621,6 +713,167 @@ test('getRevenueSummary - phase rows divide the phase consumption by the phase n
   t.is(totalRow.powerW, 10_000_000, 'the site row is not served the phase series from cache')
   t.ok(totalRow.powerUtilization > 0, 'site rows keep the ratio')
   t.ok(Number.isFinite(totalRow.downtimeMWh), 'and the downtime energy')
+})
+
+test('getRevenueSummary - a phase claims only the rebates addressed to it', async (t) => {
+  // Unique month so the daily-series month cache cannot leak across tests.
+  const dayTs = Date.UTC(2019, 9, 15)
+  const ctx = withDataProxy({
+    conf: {
+      orks: [{ rpcPublicKey: 'key1' }],
+      featureConfig: {
+        centralDCSSetup: { enabled: true },
+        phases: [{
+          id: 'phase1_5',
+          label: 'Phase 1.5',
+          minerTelemetry: false,
+          consumption: { source: 'manual' },
+          pool: {
+            accounts: [{ poolType: 'ocean', username: 'acme-addr' }],
+            rebateAddresses: ['rebate-addr']
+          }
+        }, {
+          id: 'phase2',
+          label: 'Phase 2',
+          minerTelemetry: false,
+          consumption: { source: 'manual' },
+          pool: { accounts: [{ poolType: 'ocean', username: 'other-addr' }] }
+        }]
+      }
+    },
+    net_r0: {
+      jRequest: async (_key, method, payload) => {
+        if (method === 'getHistoricalLogs') {
+          return Array.from({ length: 24 }, (_, h) => ({ ts: dayTs + h * 3600000, totalConsumptionMWh: 0.6 }))
+        }
+        if (method === 'tailLog') {
+          return [{ ts: dayTs, site_power_w: 10_000_000, hashrate_mhs_5m_sum_aggr: 1e9 }]
+        }
+        if (method === 'getWrkExtData') {
+          const key = payload.query && payload.query.key
+          if (key === 'transactions') {
+            return [{
+              ts: dayTs,
+              transactions: [
+                { ts: dayTs, satoshis_net_earned: 100000000, username: 'site-addr' },
+                { ts: dayTs, satoshis_net_earned: 50000000, username: 'acme-addr' }
+              ]
+            }]
+          }
+          if (key === 'HISTORICAL_PRICES') return [{ ts: dayTs, priceUSD: 100000 }]
+          if (key === 'current_price') return [{ currentPrice: 100000 }]
+          return []
+        }
+        if (method === 'getGlobalConfig') {
+          return {
+            nominalPowerAvailability_MW: 10,
+            phaseNominals: { phase1_5: { nominalPower_MW: 1.2 }, phase2: { nominalPower_MW: 1 } }
+          }
+        }
+        return {}
+      }
+    },
+    globalDataLib: {
+      getGlobalData: async () => [
+        { ts: dayTs + 7200000, amountBTC: 0.02, txid: 'r1', receiver: 'rebate-addr', priceUSD: 100000 },
+        { ts: dayTs + 7200000, amountBTC: 0.01, txid: 'r2', receiver: 'treasury-addr', priceUSD: 100000 }
+      ]
+    }
+  })
+
+  const query = { start: dayTs - 1000, end: dayTs + 86400000, overwriteCache: true }
+
+  const phased = await getRevenueSummary(ctx, { query: { ...query, phase: 'phase1_5' } }, {})
+  t.ok(Math.abs(phased.summary.totalRebateBTC - 0.02) < 1e-9, 'the mapped rebate lands on the phase')
+  t.ok(Math.abs(phased.summary.totalPayoutBTC - 0.5) < 1e-9, 'payouts stay scoped to the phase account')
+  t.ok(Math.abs(phased.summary.totalRevenueBTC - 0.52) < 1e-9, 'phase revenue carries its rebate')
+  const phaseRow = phased.log.find(e => e.rebateBTC > 0)
+  t.ok(phaseRow && Math.abs(phaseRow.rebateBTC - 0.02) < 1e-9, 'the day row carries the rebate')
+
+  const unmapped = await getRevenueSummary(ctx, { query: { ...query, phase: 'phase2' } }, {})
+  t.is(unmapped.summary.totalRebateBTC, 0, 'a phase without rebateAddresses claims nothing')
+
+  const total = await getRevenueSummary(ctx, { query }, {})
+  t.ok(Math.abs(total.summary.totalRebateBTC - 0.03) < 1e-9, 'the site total keeps every rebate, mapped or not')
+  t.ok(Math.abs(total.summary.totalRevenueBTC - 1.53) < 1e-9, 'site revenue is payouts plus all rebates')
+})
+
+// A manual-source phase whose ACME entries cover only `hours` of the day.
+function makePhaseCoverageCtx (dayTs, hours) {
+  return withDataProxy({
+    conf: {
+      orks: [{ rpcPublicKey: 'key1' }],
+      featureConfig: {
+        centralDCSSetup: { enabled: true },
+        phases: [{
+          id: 'phase1',
+          label: 'Phase 1',
+          minerTelemetry: false,
+          consumption: { source: 'manual' },
+          pool: { accounts: [{ poolType: 'ocean', username: 'acme-addr' }] }
+        }]
+      }
+    },
+    net_r0: {
+      jRequest: async (_key, method, payload) => {
+        if (method === 'getHistoricalLogs') {
+          return hours.map(h => ({ ts: dayTs + h * 3600000, totalConsumptionMWh: 0.6 }))
+        }
+        if (method === 'tailLog') return [{ ts: dayTs, site_power_w: 10_000_000 }]
+        if (method === 'getWrkExtData') {
+          const key = payload.query && payload.query.key
+          if (key === 'HISTORICAL_PRICES') return [{ ts: dayTs, priceUSD: 100000 }]
+          if (key === 'current_price') return [{ currentPrice: 100000 }]
+          return []
+        }
+        if (method === 'getGlobalConfig') {
+          return { nominalPowerAvailability_MW: 10, phaseNominals: { phase1: { nominalPower_MW: 1.2 } } }
+        }
+        return {}
+      }
+    },
+    globalDataLib: { getGlobalData: async () => [] }
+  })
+}
+
+test('getRevenueSummary - phase days count the hours without an entry', async (t) => {
+  const dayTs = Date.UTC(2019, 6, 15)
+  const covered = Array.from({ length: 24 }, (_, h) => h).filter(h => ![3, 4, 5].includes(h))
+  const ctx = makePhaseCoverageCtx(dayTs, covered)
+  const query = { start: dayTs, end: dayTs + 86400000 - 1, phase: 'phase1' }
+
+  const res = await getRevenueSummary(ctx, { query }, {})
+  const row = res.log.find(e => e.ts === dayTs)
+  t.is(row.missingHours, 3, 'the gap is surfaced on the day')
+  t.is(row.powerW, 600000, 'power still averages the hours present')
+  t.is(res.summary.missingHours, 3)
+
+  const consumption = await getConsumption(ctx, { query: { ...query, interval: '1h' } })
+  t.is(res.summary.missingHours, consumption.summary.missingHours, 'matches /metrics/consumption?phase=')
+})
+
+test('getRevenueSummary - a phase window without entries is unknown, not idle', async (t) => {
+  const dayTs = Date.UTC(2019, 7, 15)
+  const ctx = makePhaseCoverageCtx(dayTs, [])
+  const query = { start: dayTs, end: dayTs + 86400000 - 1, phase: 'phase1' }
+
+  const daily = await getRevenueSummary(ctx, { query }, {})
+  const row = daily.log.find(e => e.ts === dayTs)
+  t.is(row.missingHours, 24)
+  t.is(row.powerUtilization, null, 'no utilization without input')
+  t.is(row.downtimeMWh, null, 'and no downtime')
+  t.is(daily.summary.avgPowerUtilization, null)
+  t.is(daily.summary.totalDowntimeMWh, null, 'the total is not the full nominal')
+  t.is(daily.summary.missingHours, 24)
+
+  const monthly = await getRevenueSummary(ctx, { query: { ...query, period: 'monthly' } }, {})
+  t.is(monthly.log[0].downtimeMWh, null, 'the period sum does not read null as zero downtime')
+  t.is(monthly.log[0].missingHours, 24)
+  t.is(monthly.summary.totalDowntimeMWh, null)
+
+  const site = await getRevenueSummary(ctx, { query: { start: query.start, end: query.end } }, {})
+  t.is(site.summary.missingHours, undefined, 'the site summary shape is unchanged')
+  t.ok(site.log.every(e => !('missingHours' in e)))
 })
 
 test('getRevenueSummary monthly - rates use MEAN, totals use SUM', async (t) => {
@@ -1739,6 +1992,116 @@ test('resolveLcoeUsdPerMwh - falls back to zero on anything unusable', (t) => {
   t.is(resolveLcoeUsdPerMwh({ lcoe: { effectiveUsdPerMwh: 'cheap' } }), 0, 'non-numeric')
   t.is(resolveLcoeUsdPerMwh({ lcoe: { effectiveUsdPerMwh: -5 } }), 0, 'negative')
   t.pass()
+})
+
+test('getRevenueSummary - phase costs and capex follow the phase build-out', async (t) => {
+  // Unique month so the daily-series month cache cannot leak across tests.
+  const dayTs = Date.UTC(2019, 6, 15)
+  const phases = [
+    {
+      id: 'phase1',
+      minerTelemetry: true,
+      consumption: { source: 'remainder', meterKey: 'site-pm' },
+      pool: { accounts: [{ poolType: 'ocean', username: 'site-addr' }] }
+    },
+    {
+      id: 'phase1_5',
+      minerTelemetry: false,
+      consumption: { source: 'manual' },
+      pool: { accounts: [{ poolType: 'ocean', username: 'acme-addr' }] }
+    }
+  ]
+  // A stale Cost Input capex must not leak: capex comes from the global config only.
+  const costParameters = {
+    capexUsd: 99,
+    lcoe: { effectiveUsdPerMwh: 50 },
+    phases: { phase1_5: { capexUsd: 99 } }
+  }
+  const ctx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }], featureConfig: { centralDCSSetup: { enabled: true }, phases } },
+    net_r0: {
+      jRequest: async (_key, method, payload) => {
+        if (method === 'getHistoricalLogs') {
+          return Array.from({ length: 24 }, (_, h) => ({ ts: dayTs + h * 3600000, totalConsumptionMWh: 0.6 }))
+        }
+        if (method === 'tailLog') {
+          return [{ ts: dayTs, site_power_w: 10_000_000, by_meter_power_w: { 'site-pm': 10_000_000 }, hashrate_mhs_5m_sum_aggr: 1e9 }]
+        }
+        if (method === 'getWrkExtData') {
+          const key = payload.query && payload.query.key
+          if (key === 'transactions') {
+            return [{ ts: dayTs, transactions: [{ ts: dayTs, satoshis_net_earned: 50000000, username: 'acme-addr' }] }]
+          }
+          if (key === 'HISTORICAL_PRICES') return [{ ts: dayTs, priceUSD: 100000 }]
+          if (key === 'current_price') return [{ currentPrice: 100000 }]
+          return []
+        }
+        if (method === 'getGlobalConfig') {
+          return {
+            nominalPowerAvailability_MW: 10,
+            phaseNominals: { phase1: { nominalPower_MW: 8 }, phase1_5: { nominalPower_MW: 1.2 } },
+            capexUsd: 1000,
+            phaseCapexUsd: { phase1_5: 400 }
+          }
+        }
+        return {}
+      }
+    },
+    globalDataLib: {
+      getGlobalData: async ({ type }) => {
+        if (type === 'costParameters') return costParameters
+        // A legacy month carrying the whole site's energy bill: 31000 / 31 days.
+        if (type === 'productionCosts') return [{ site: 'site1', year: 2019, month: 7, energyCostsUSD: 31000, operationalCostsUSD: 3100 }]
+        return []
+      }
+    }
+  })
+  const query = { start: dayTs - 1000, end: dayTs + 86400000, overwriteCache: true }
+  const dayRow = (res) => res.log.find(e => e.ts === dayTs)
+
+  const phased = await getRevenueSummary(ctx, { query: { ...query, phase: 'phase1_5' } }, {})
+  t.ok(Math.abs(dayRow(phased).energyCostsUSD - 0.6 * 24 * 50) < 1e-9, 'phase energy is its own consumption at LCOE, not the site bill')
+  t.is(dayRow(phased).operationalCostsUSD, 0, 'manual-source phase carries no Cost Input opex')
+  t.is(phased.summary.capexUsd, 400, 'phase 1.5 amortizes its own capex')
+  t.alike(phased.summary.capexMissingPhases, [])
+
+  const phase1 = await getRevenueSummary(ctx, { query: { ...query, phase: 'phase1' } }, {})
+  t.ok(Math.abs(dayRow(phase1).energyCostsUSD - (10 - 0.6) * 24 * 50) < 1e-6, 'phase 1 energy is the meter remainder at LCOE')
+  t.is(dayRow(phase1).operationalCostsUSD, 100, 'phase 1 carries the Cost Input opex')
+  t.is(phase1.summary.capexUsd, 1000, 'phase 1 amortizes the existing capex')
+
+  const total = await getRevenueSummary(ctx, { query }, {})
+  t.is(dayRow(total).energyCostsUSD, 1000, 'the site view keeps the stored bill')
+  t.is(dayRow(total).operationalCostsUSD, 100)
+  t.is(total.summary.capexUsd, 1400, 'site capex sums the build-out and phase 1.5')
+})
+
+test('resolveCapex - splits capex along the phase build-outs', (t) => {
+  const phases = [
+    { id: 'phase1', consumption: { source: 'remainder', meterKey: 'site-pm' } },
+    { id: 'phase1_5', consumption: { source: 'manual' } }
+  ]
+  const ctx = { conf: { featureConfig: { phases } } }
+  const params = [{ capexUsd: 1000, phaseCapexUsd: { phase1_5: 400 } }]
+
+  t.alike(resolveCapex(ctx, null, params), { capexUsd: 1400, capexMissingPhases: [] }, 'site sums both')
+  t.alike(resolveCapex(ctx, phases[0], params), { capexUsd: 1000, capexMissingPhases: [] }, 'phase 1 keeps the existing capex')
+  t.alike(resolveCapex(ctx, phases[1], params), { capexUsd: 400, capexMissingPhases: [] }, 'phase 1.5 has its own')
+
+  const pending = [{ capexUsd: 1000 }]
+  t.alike(resolveCapex(ctx, null, pending), { capexUsd: 1000, capexMissingPhases: ['phase1_5'] }, 'a pending phase is flagged, not zeroed')
+  t.alike(resolveCapex(ctx, phases[1], pending), { capexUsd: null, capexMissingPhases: ['phase1_5'] }, 'phase 1.5 has no capex yet')
+  t.alike(resolveCapex(ctx, phases[0], []), { capexUsd: null, capexMissingPhases: [] })
+
+  t.alike(resolveCapex({ conf: {} }, null, [{ capexUsd: 1000 }]), { capexUsd: 1000, capexMissingPhases: [] }, 'sites without phases are unchanged')
+})
+
+test('resolveCapex - reads the first ork that carries capex', (t) => {
+  const ctx = { conf: {} }
+  const results = [{ error: 'ERR_TIMEOUT' }, [{ nominalAvailablePowerMWh: 22.5 }], [{ capexUsd: 1000 }], { capexUsd: 5 }]
+
+  t.alike(resolveCapex(ctx, null, results), { capexUsd: 1000, capexMissingPhases: [] }, 'skips errors and orks without capex')
+  t.alike(resolveCapex(ctx, null, undefined), { capexUsd: null, capexMissingPhases: [] }, 'no global config is null, not zero')
 })
 
 test('getCostParameters - returns an empty object without globalDataLib', async (t) => {
