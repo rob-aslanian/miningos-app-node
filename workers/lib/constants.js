@@ -48,6 +48,8 @@ const AUTH_PERMISSIONS = {
   POOL_CONFIG: 'pool_config',
   POOL_CONFIG_APPROVE: 'pool_config_approve',
   WORK_ORDER: 'work_order',
+  WORK_ORDER_LOCK: 'work_order_lock',
+  REPAIR_DASHBOARD: 'repair_dashboard',
   ALERT_CONFIG: 'alert_config',
   ALERT_CONFIG_SENSITIVE: 'alert_config_sensitive'
 }
