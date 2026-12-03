@@ -9,7 +9,7 @@ const {
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT
 } = require('../../constants')
-const { getWorkOrderRackId } = require('../lib/work.orders')
+const { getWorkOrderRackId, assertWorkOrderUnlocked } = require('../lib/work.orders')
 const { safeContentDispositionFilename } = require('../lib/queryUtils')
 
 async function _loadWorkOrder (ctx, id) {
@@ -41,6 +41,7 @@ async function uploadWorkOrderFile (ctx, req) {
     err.statusCode = 404
     throw err
   }
+  assertWorkOrderUnlocked(wo)
   if (WORK_ORDER_TERMINAL_STATUSES.includes(wo.info?.status)) {
     const err = new Error('ERR_WO_INVALID_STATUS_TRANSITION')
     err.statusCode = 400
@@ -138,6 +139,7 @@ async function deleteWorkOrderFile (ctx, req) {
     err.statusCode = 404
     throw err
   }
+  assertWorkOrderUnlocked(wo)
   if (WORK_ORDER_TERMINAL_STATUSES.includes(wo.info?.status)) {
     const err = new Error('ERR_WO_INVALID_STATUS_TRANSITION')
     err.statusCode = 400

@@ -206,3 +206,36 @@ test('handlers: deleteWorkOrderFile blocked on closed WO', async (t) => {
     /ERR_WO_INVALID_STATUS_TRANSITION/
   )
 })
+
+test('handlers: uploadWorkOrderFile and deleteWorkOrderFile 400 ERR_WO_LOCKED on a locked WO before any file call', async (t) => {
+  const wo = { id: 'wo-1', info: { status: 'open', locked: true, files: [{ id: 'f-1', blobRef: 'ref' }] } }
+
+  const up = buildCtx({ wo })
+  const upErr = await handlers.uploadWorkOrderFile(up.ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1' },
+    file: async () => mockFile('image/png', 'AAAA')
+  }).catch(e => e)
+  t.is(upErr.message, 'ERR_WO_LOCKED')
+  t.is(upErr.statusCode, 400)
+  t.alike(up.fileCalls, [], 'nothing stored')
+  t.alike(up.pushed, [], 'WO untouched')
+
+  const del = buildCtx({ wo })
+  const delErr = await handlers.deleteWorkOrderFile(del.ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1', fileId: 'f-1' }
+  }).catch(e => e)
+  t.is(delErr.message, 'ERR_WO_LOCKED')
+  t.alike(del.fileCalls, [], 'nothing removed')
+  t.alike(del.pushed, [], 'WO untouched')
+})
+
+test('handlers: downloadWorkOrderFile still serves files of a locked WO', async (t) => {
+  const wo = { id: 'wo-1', info: { status: 'closed', locked: true, files: [{ id: 'f-1', name: 'a.txt', mime: 'text/plain', blobRef: 'ref' }] } }
+  const { ctx } = buildCtx({ wo })
+  let sent
+  const rep = { header: () => {}, send: (b) => { sent = b } }
+  await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, rep)
+  t.is(sent.toString(), 'hello')
+})

@@ -1708,3 +1708,110 @@ test('handlers: getWorkOrderAudit calls getHistoricalLogs filtered by id', async
   t.is(received.params.query['thing.id'], 'wo-1')
   t.is(out.length, 1)
 })
+
+const LOCKED_WO = { id: 'wo-1', code: 'IVI-3-0001', type: 'inventory-work_order', info: { status: 'open', locked: true, lockedBy: 'mgr@test', lockedAt: 1 } }
+const UNLOCKED_WO = { id: 'wo-1', code: 'IVI-3-0001', type: 'inventory-work_order', info: { status: 'open', locked: false, lockedBy: null, lockedAt: null } }
+
+function lockFlow (wo) {
+  const pushed = []
+  const comments = []
+  const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'k' }], async (_k, method, params) => {
+    if (method === 'listThings') return wo ? [structuredClone(wo)] : []
+    if (method === 'pushAction') { pushed.push(params); return { id: 'action-1', errors: [] } }
+    if (method === 'saveThingComment') { comments.push(params); return 1 }
+    return null
+  })
+  ctx.authLib = mockAuthLib
+  ctx._workOrderRackId = RACK
+  return { ctx, pushed, comments }
+}
+
+test('handlers: lockWorkOrder pushes an update carrying info.locked alone', async (t) => {
+  const flow = lockFlow(UNLOCKED_WO)
+  await handlers.lockWorkOrder(flow.ctx, { ...userMeta('mgr@test'), params: { id: 'wo-1' } })
+  t.is(flow.pushed.length, 1)
+  t.is(flow.pushed[0].action, 'updateThing')
+  t.alike(flow.pushed[0].params[0], { rackId: RACK, id: 'wo-1', info: { locked: true } }, 'the rack stamps lockedBy / lockedAt itself')
+  t.is(flow.pushed[0].voter, 'mgr@test')
+})
+
+test('handlers: unlockWorkOrder pushes info.locked = false, also on a locked WO', async (t) => {
+  const flow = lockFlow(LOCKED_WO)
+  await handlers.unlockWorkOrder(flow.ctx, { ...userMeta('mgr@test'), params: { id: 'wo-1' } })
+  t.alike(flow.pushed[0].params[0].info, { locked: false })
+})
+
+test('handlers: lockWorkOrder 400s on an already locked WO; lock and unlock 404 a missing WO', async (t) => {
+  const locked = lockFlow(LOCKED_WO)
+  const err = await handlers.lockWorkOrder(locked.ctx, { ...userMeta(), params: { id: 'wo-1' } }).catch(e => e)
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.is(err.statusCode, 400)
+  t.is(locked.pushed.length, 0)
+
+  const missing = lockFlow(null)
+  for (const fn of [handlers.lockWorkOrder, handlers.unlockWorkOrder]) {
+    const e = await fn(missing.ctx, { ...userMeta(), params: { id: 'nope' } }).catch(e => e)
+    t.is(e.statusCode, 404)
+    t.is(e.message, 'ERR_WORK_ORDER_NOT_FOUND')
+  }
+  t.is(missing.pushed.length, 0)
+})
+
+test('handlers: every WO write handler 400s ERR_WO_LOCKED on a locked WO and pushes nothing', async (t) => {
+  const calls = [
+    ['updateWorkOrder', { issue: 'x' }],
+    ['closeWorkOrder', { finalResult: 'done' }],
+    ['cancelWorkOrder', { reason: 'dup' }],
+    ['reopenWorkOrder', { reason: 'rework' }],
+    ['assignWorkOrder', { assignedTo: 'tech@test' }],
+    ['appendWorkLogEntry', { text: 'swapped fan' }],
+    ['appendWorkOrderNote', { text: 'note' }]
+  ]
+  for (const [name, body] of calls) {
+    const flow = lockFlow(LOCKED_WO)
+    const err = await handlers[name](flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body }).catch(e => e)
+    t.is(err?.message, 'ERR_WO_LOCKED', `${name} rejects`)
+    t.is(err?.statusCode, 400, `${name} answers 400`)
+    t.is(flow.pushed.length + flow.comments.length, 0, `${name} writes nothing`)
+  }
+})
+
+test('handlers: WO write handlers still go through on an unlocked WO', async (t) => {
+  for (const [name, body] of [['closeWorkOrder', {}], ['assignWorkOrder', { assignedTo: 'a' }], ['appendWorkOrderNote', { text: 'n' }]]) {
+    const flow = lockFlow(UNLOCKED_WO)
+    await handlers[name](flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body })
+    t.is(flow.pushed.length + flow.comments.length, 1, `${name} writes`)
+  }
+})
+
+test('handlers: the locked check wins over the closed-WO check on the work log', async (t) => {
+  const flow = lockFlow({ ...LOCKED_WO, info: { ...LOCKED_WO.info, status: 'closed' } })
+  const err = await handlers.appendWorkLogEntry(flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body: { text: 'x' } }).catch(e => e)
+  t.is(err.message, 'ERR_WO_LOCKED')
+})
+
+test('handlers: getWorkOrder returns lock fields, defaulting them on WOs stored before the lock', async (t) => {
+  const locked = lockFlow({ ...LOCKED_WO, info: { ...LOCKED_WO.info, deviceCode: 'X' } })
+  const wo = await handlers.getWorkOrder(locked.ctx, { params: { id: 'wo-1' } })
+  t.is(wo.info.locked, true)
+  t.is(wo.info.lockedBy, 'mgr@test')
+  t.is(wo.info.lockedAt, 1)
+
+  const legacy = lockFlow({ id: 'wo-1', type: 'inventory-work_order', info: { status: 'open', deviceCode: 'X' } })
+  const old = await handlers.getWorkOrder(legacy.ctx, { params: { id: 'wo-1' } })
+  t.is(old.info.locked, false)
+  t.is(old.info.lockedBy, null)
+  t.is(old.info.lockedAt, null)
+})
+
+test('handlers: listWorkOrders defaults lock fields only when no projection was asked for', async (t) => {
+  const items = () => [{ id: 'wo-1', info: { status: 'open' } }, { id: 'wo-2', info: { status: 'open', locked: true, lockedBy: 'm', lockedAt: 2 } }]
+  const flow = listFlow({ items: items(), total: 2 })
+  const page = await handlers.listWorkOrders(flow.ctx, { query: {} })
+  t.alike(page.data.map(w => w.info.locked), [false, true])
+  t.alike(page.data.map(w => w.info.lockedBy), [null, 'm'])
+
+  const projected = listFlow({ items: [{ id: 'wo-1', info: { status: 'open' } }], total: 1 })
+  const p = await handlers.listWorkOrders(projected.ctx, { query: { fields: '{"info.status":1}' } })
+  t.absent('locked' in p.data[0].info, 'a projected WO is returned as projected')
+})

@@ -14,7 +14,15 @@ const {
   IN_OPERATION_STATUS
 } = require('../../constants')
 const { renderWorkOrderCsv, renderWorkOrdersBulkCsv, renderRmaCsv } = require('../lib/work.order.export')
-const { submitWorkOrderAction, getWorkOrderRackId, assertActionApplied, assertActionsExecuted } = require('../lib/work.orders')
+const {
+  submitWorkOrderAction,
+  getWorkOrderRackId,
+  loadWorkOrder,
+  assertWorkOrderUnlocked,
+  withLockFields,
+  assertActionApplied,
+  assertActionsExecuted
+} = require('../lib/work.orders')
 
 async function _resolvePartByIdentifier (ctx, identifier) {
   const results = await ctx.dataProxy.requestData('listThings', {
@@ -579,7 +587,13 @@ async function _syncMinerMacAddress (ctx, req, woId, partsMoves) {
   }
 }
 
+// A missing WO is left to the rack, which reports ERR_THING_NOTFOUND as before.
+async function _assertUnlocked (ctx, id) {
+  assertWorkOrderUnlocked(await loadWorkOrder(ctx, id))
+}
+
 async function updateWorkOrder (ctx, req) {
+  await _assertUnlocked(ctx, req.params.id)
   const { info: extraInfo, ...body } = req.body
   const info = { ...body, ...extraInfo }
   const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
@@ -589,28 +603,53 @@ async function updateWorkOrder (ctx, req) {
 }
 
 async function closeWorkOrder (ctx, req) {
+  await _assertUnlocked(ctx, req.params.id)
   const info = { status: 'closed', closedAt: Date.now() }
   if (req.body?.finalResult) info.finalResult = req.body.finalResult
   return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
 }
 
 async function cancelWorkOrder (ctx, req) {
+  await _assertUnlocked(ctx, req.params.id)
   const info = { status: 'cancelled' }
   if (req.body?.reason) info.cancelReason = req.body.reason
   return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
 }
 
 async function reopenWorkOrder (ctx, req) {
+  await _assertUnlocked(ctx, req.params.id)
   const info = { status: 'open', closedAt: null }
   if (req.body?.reason) info.reopenReason = req.body.reason
   return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
 }
 
 async function assignWorkOrder (ctx, req) {
+  await _assertUnlocked(ctx, req.params.id)
   return submitWorkOrderAction(ctx, req, 'updateThing', {
     id: req.params.id,
     info: { assignedTo: req.body.assignedTo }
   })
+}
+
+// The rack only accepts lock and unlock as an update carrying info.locked
+// alone, and stamps lockedBy / lockedAt itself from the voter.
+async function _setWorkOrderLock (ctx, req, locked) {
+  const wo = await loadWorkOrder(ctx, req.params.id)
+  if (!wo) {
+    const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
+    err.statusCode = 404
+    throw err
+  }
+  if (locked) assertWorkOrderUnlocked(wo)
+  return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info: { locked } })
+}
+
+async function lockWorkOrder (ctx, req) {
+  return _setWorkOrderLock(ctx, req, true)
+}
+
+async function unlockWorkOrder (ctx, req) {
+  return _setWorkOrderLock(ctx, req, false)
 }
 
 function _buildWorkOrderQuery (qs) {
@@ -655,12 +694,17 @@ async function listWorkOrders (ctx, req) {
   if (req.query.serialNum) {
     query.$and = [...(query.$and ?? []), await _serialNumClause(ctx, req.query.serialNum)]
   }
-  return listThingsWithCount(ctx, query, {
+  const fields = req.query.fields && parseJsonQueryParam(req.query.fields, 'ERR_FIELDS_INVALID_JSON')
+  const page = await listThingsWithCount(ctx, query, {
     offset: req.query.offset ?? 0,
     limit: req.query.limit ?? 100,
     sort: req.query.sort && parseJsonQueryParam(req.query.sort, 'ERR_SORT_INVALID_JSON'),
-    fields: req.query.fields && parseJsonQueryParam(req.query.fields, 'ERR_FIELDS_INVALID_JSON')
+    fields
   })
+  // A projection may have left the lock fields out on purpose; defaulting
+  // them would then report a locked WO as unlocked.
+  if (!fields) page.data.forEach(withLockFields)
+  return page
 }
 
 async function getWorkOrder (ctx, req) {
@@ -680,7 +724,7 @@ async function getWorkOrder (ctx, req) {
     const part = await _resolvePartByIdentifier(ctx, identifier).catch(() => null)
     if (part?.code) wo.info.deviceCode = part.code
   }
-  return wo
+  return withLockFields(wo)
 }
 
 async function appendWorkLogEntry (ctx, req) {
@@ -695,6 +739,7 @@ async function appendWorkLogEntry (ctx, req) {
     err.statusCode = 404
     throw err
   }
+  assertWorkOrderUnlocked(found)
   if (WORK_ORDER_TERMINAL_STATUSES.includes(found.info?.status)) {
     const err = new Error('ERR_WO_INVALID_STATUS_TRANSITION')
     err.statusCode = 400
@@ -718,11 +763,13 @@ async function appendWorkOrderNote (ctx, req) {
   const wo = await ctx.dataProxy.requestData('listThings', {
     query: { id: req.params.id, type: WORK_ORDER_THING_TYPE }
   })
-  if (!flattenRpcResults(wo).length) {
+  const found = flattenRpcResults(wo)[0]
+  if (!found) {
     const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
     err.statusCode = 404
     throw err
   }
+  assertWorkOrderUnlocked(found)
 
   return ctx.dataProxy.requestData('saveThingComment', {
     rackId,
@@ -851,6 +898,8 @@ module.exports = {
   cancelWorkOrder,
   reopenWorkOrder,
   assignWorkOrder,
+  lockWorkOrder,
+  unlockWorkOrder,
   appendWorkLogEntry,
   appendWorkOrderNote,
   listWorkOrderNotes,

@@ -161,3 +161,29 @@ test('submitWorkOrderAction - throws ERR_WORK_ORDER_RACK_NOT_FOUND when no WO ra
     /ERR_WORK_ORDER_RACK_NOT_FOUND/
   )
 })
+
+test('assertWorkOrderUnlocked - throws a 400 ERR_WO_LOCKED only for a locked WO', (t) => {
+  const { assertWorkOrderUnlocked } = require('../../../workers/lib/server/lib/work.orders')
+  const err = (() => { try { assertWorkOrderUnlocked({ info: { locked: true } }) } catch (e) { return e } })()
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.is(err.statusCode, 400)
+  for (const wo of [null, undefined, {}, { info: {} }, { info: { locked: false } }, { info: { locked: 'true' } }]) {
+    assertWorkOrderUnlocked(wo)
+  }
+  t.pass('missing, legacy and unlocked WOs pass')
+})
+
+test('withLockFields - defaults missing lock fields and keeps stored ones', (t) => {
+  const { withLockFields } = require('../../../workers/lib/server/lib/work.orders')
+  t.alike(withLockFields({ info: {} }).info, { locked: false, lockedBy: null, lockedAt: null })
+  t.alike(withLockFields({ info: { locked: true, lockedBy: 'm', lockedAt: 5 } }).info, { locked: true, lockedBy: 'm', lockedAt: 5 })
+  t.is(withLockFields(null), null)
+})
+
+test('loadWorkOrder - looks the WO up by id and type', async (t) => {
+  const { loadWorkOrder } = require('../../../workers/lib/server/lib/work.orders')
+  let query
+  const ctx = { dataProxy: { requestData: async (_m, p) => { query = p.query; return [[{ id: 'wo-1' }]] } } }
+  t.alike(await loadWorkOrder(ctx, 'wo-1'), { id: 'wo-1' })
+  t.alike(query, { id: 'wo-1', type: 'inventory-work_order' })
+})

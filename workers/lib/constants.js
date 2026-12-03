@@ -66,6 +66,8 @@ const WORK_ORDER_THING_TYPE = 'inventory-work_order'
 const WORK_ORDER_TYPES = { REGISTER: 1, MOVE: 2, MICROBT_MINER: 3, MICROBT_NON_MINER: 4 }
 const WORK_ORDER_TERMINAL_STATUSES = ['closed', 'cancelled']
 const WORK_ORDER_NOTE_KIND = 'note'
+// Suffix the UI puts on part-repair action batches, whose batch UID is the WO id.
+const WORK_ORDER_REPAIR_BATCH_SUFFIX = 'repair'
 const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller']
 const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'emca.container', 'scrapped', 'disposed', 'unknown']
 const MINER_ROOM_LOCATION = 'miner.room'
@@ -259,6 +261,8 @@ const ENDPOINTS = {
   WORK_ORDER_CLOSE: '/auth/work-orders/:id/close',
   WORK_ORDER_CANCEL: '/auth/work-orders/:id/cancel',
   WORK_ORDER_REOPEN: '/auth/work-orders/:id/reopen',
+  WORK_ORDER_LOCK: '/auth/work-orders/:id/lock',
+  WORK_ORDER_UNLOCK: '/auth/work-orders/:id/unlock',
   // Spare Part endpoints
   SPARE_PARTS: '/auth/spare-parts',
   SPARE_PARTS_BATCH: '/auth/spare-parts/batch',
@@ -1591,6 +1595,7 @@ module.exports = {
   WORK_ORDER_TYPES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
+  WORK_ORDER_REPAIR_BATCH_SUFFIX,
   WORK_ORDER_VALID_DEVICE_TYPES,
   MINER_LOCATIONS,
   MINER_ROOM_LOCATION,

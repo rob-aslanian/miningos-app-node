@@ -16,6 +16,8 @@ const {
   cancelWorkOrder,
   reopenWorkOrder,
   assignWorkOrder,
+  lockWorkOrder,
+  unlockWorkOrder,
   appendWorkLogEntry,
   appendWorkOrderNote,
   listWorkOrderNotes,
@@ -117,6 +119,18 @@ module.exports = (ctx) => [
     url: ENDPOINTS.WORK_ORDER_ASSIGN,
     schema: schemas.assign,
     ...createAuthRoute(ctx, assignWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER])
+  },
+  {
+    method: HTTP_METHODS.POST,
+    url: ENDPOINTS.WORK_ORDER_LOCK,
+    schema: schemas.lock,
+    ...createAuthRoute(ctx, lockWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER_LOCK])
+  },
+  {
+    method: HTTP_METHODS.POST,
+    url: ENDPOINTS.WORK_ORDER_UNLOCK,
+    schema: schemas.lock,
+    ...createAuthRoute(ctx, unlockWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER_LOCK])
   },
   {
     method: HTTP_METHODS.POST,

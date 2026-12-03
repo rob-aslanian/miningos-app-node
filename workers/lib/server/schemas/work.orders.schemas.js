@@ -214,6 +214,10 @@ const assign = {
   }
 }
 
+const lock = {
+  params: byId.params
+}
+
 const log = {
   params: byId.params,
   body: {
@@ -276,4 +280,4 @@ const exportBulk = {
   querystring: idsQuerystring(8000)
 }
 
-module.exports = { create, createBatch, list, byId, update, close, cancel, reopen, assign, audit, log, notesAppend, notesList, export: exportRoute, exportRma, exportBulk }
+module.exports = { create, createBatch, list, byId, update, close, cancel, reopen, assign, lock, audit, log, notesAppend, notesList, export: exportRoute, exportRma, exportBulk }

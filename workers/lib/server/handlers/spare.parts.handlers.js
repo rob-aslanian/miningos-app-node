@@ -9,7 +9,7 @@ const {
   WORK_ORDER_VALID_DEVICE_TYPES,
   SPARE_PART_INITIAL_LOCATION
 } = require('../../constants')
-const { getWorkOrderRackId } = require('../lib/work.orders')
+const { getWorkOrderRackId, assertWorkOrderUnlocked } = require('../lib/work.orders')
 
 function _pushErrors (results) {
   return (results || []).flatMap(r => r?.errors || [])
@@ -63,6 +63,7 @@ async function updateSparePart (ctx, req) {
       err.statusCode = 400
       throw err
     }
+    assertWorkOrderUnlocked(wo)
     if (WORK_ORDER_TERMINAL_STATUSES.includes(wo.info?.status)) {
       const err = new Error('ERR_WO_INVALID_STATUS_TRANSITION')
       err.statusCode = 400
@@ -88,6 +89,10 @@ async function updateSparePart (ctx, req) {
     workOrderCode = wo.code
     part = p
     replacedPart = rp
+  } else if (workOrderId) {
+    // Edits made on behalf of a WO (e.g. Edit Device Info) don't move the
+    // part, but a locked WO still freezes them.
+    assertWorkOrderUnlocked(await _loadWorkOrder(ctx, workOrderId))
   }
 
   const { permissions } = await ctx.authLib.getTokenPerms(req._info.authToken)
