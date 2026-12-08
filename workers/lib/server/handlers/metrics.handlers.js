@@ -25,6 +25,7 @@ const {
   localDayStart,
   nextLocalDayStart,
   safeDiv,
+  toFiniteOrNull,
   flattenRpcResults
 } = require('../../utils')
 const {
@@ -43,6 +44,8 @@ const {
   extractContainerFromMinerKey,
   resolveInterval,
   getIntervalConfig,
+  rawIntervalStepMs,
+  rawIntervalLimit,
   mergeGroupedField,
   extractKeyEntry,
   rollupLocalMonths,
@@ -368,12 +371,15 @@ async function resolveHashrate (ctx, req, phase = null) {
   // miner-telemetry series against what the pools credited.
   const withPool = req.query.pool === true || req.query.pool === 'true'
 
+  // A raw interval reads the log at its own cadence: no groupRange to bucket by and
+  // nothing to average, but a limit, since the store pages an ungrouped read.
+  const stepMs = rawIntervalStepMs(interval)
+  const rawLimit = rawIntervalLimit(interval, start, end)
   const res = await ctx.dataProxy.requestData(RPC_METHODS.TAIL_LOG, {
     type: WORKER_TYPES.MINER,
     tag: WORKER_TAGS.MINER,
     key,
-    groupRange,
-    shouldCalculateAvg: true,
+    ...(rawLimit ? { limit: rawLimit } : { groupRange, shouldCalculateAvg: true }),
     start,
     end,
     fields: { [field]: 1, ...(withNominal && { [LOG_FIELDS.NOMINAL_HASHRATE_SUM]: 1 }) },
@@ -410,7 +416,7 @@ async function resolveHashrate (ctx, req, phase = null) {
 
   if (withPool) {
     const accounts = phase ? lPhases.getPhaseAccountKeys(phase) : null
-    await mergePoolHashrate(ctx, log, { start, end, groupRange, accounts })
+    await mergePoolHashrate(ctx, log, { start, end, groupRange, bucketMs: stepMs, accounts })
   }
 
   const summary = calculateHashrateSummary(log, withNominal)
@@ -469,10 +475,11 @@ async function getSiteNominalHashrate (ctx) {
 
 // Attaches the pool-reported hashrate to each miner-telemetry bucket, using the
 // bucket's own time window so both series cover exactly the same period.
-async function mergePoolHashrate (ctx, log, { start, end, groupRange, accounts = null }) {
+async function mergePoolHashrate (ctx, log, { start, end, groupRange, bucketMs: rawBucketMs, accounts = null }) {
   if (!log.length) return
 
-  const bucketMs = RANGE_BUCKETS[groupRange] || (60 * 60 * 1_000) // '1H'
+  // A raw interval has no groupRange to look up, so its step comes in directly.
+  const bucketMs = rawBucketMs || RANGE_BUCKETS[groupRange] || (60 * 60 * 1_000) // '1H'
   const buckets = log.map((entry) => ({
     ts: entry.ts,
     startTs: entry.timeRange?.startTs ?? entry.ts,
@@ -512,9 +519,12 @@ async function resolvePoolOnlyHashrate (ctx, req, phase) {
   // Cut on the same grid as the phase's consumption and efficiency: whole hours inside
   // the range, and days/weeks in the site's zone clamped to [start, end]. The UTC grid
   // started the first bucket before `start` and ran the last one past `end`.
+  // A raw interval cuts on its own step instead, so a phase answers '5m' with 5-minute
+  // slots rather than silently handing back the hours every other interval is built from.
+  const stepMs = rawIntervalStepMs(interval) ?? HOUR_MS
   const hours = []
-  for (let ts = Math.ceil(start / HOUR_MS) * HOUR_MS; ts <= end; ts += HOUR_MS) {
-    hours.push({ ts, timeRange: { startTs: ts, endTs: ts + HOUR_MS - 1 } })
+  for (let ts = Math.ceil(start / stepMs) * stepMs; ts <= end; ts += stepMs) {
+    hours.push({ ts, timeRange: { startTs: ts, endTs: ts + stepMs - 1 } })
   }
   const slots = isLocalInterval(interval)
     ? groupLocalBuckets(hours, { interval, timezone: resolveTimezone(ctx, req), start, end })
@@ -629,11 +639,17 @@ async function getGoupedHashrate (ctx, req) {
   // and without a timeRange, so no pool sample paired with it.
   const interval = resolveInterval(start, end, req.query.interval)
   const local = isLocalInterval(interval)
+  // Grouped rows honour a raw interval too - coarsening one here would answer at a
+  // resolution nobody asked for, the very thing this path exists to stop. The limit is
+  // what makes that safe: an ungrouped read is paged, and without one a null groupRange
+  // would reach the store unbounded.
+  const rawLimit = local ? null : rawIntervalLimit(interval, start, end)
 
   const res = await ctx.dataProxy.requestData(RPC_METHODS.TAIL_LOG, {
     type: WORKER_TYPES.MINER,
     tag: WORKER_TAGS.MINER,
     ...getIntervalConfig(local ? '1h' : interval),
+    ...(rawLimit && { limit: rawLimit }),
     shouldCalculateAvg: true,
     start,
     end,
@@ -688,47 +704,79 @@ function calculateHashrateSummary (log, withNominal = false) {
   return summary
 }
 
+// Sums the readable samples of each group across a set of group maps. A missing sample
+// (null, NaN, ...) is skipped rather than counted as 0, and a group seen only with missing
+// samples is kept with a count of 0, so its average comes out null. Also returns how many
+// maps each group appeared in (missing samples included), how many maps there were, and
+// how many of them listed at least one group (an empty map is an hour with no data).
+function sumGroupSamples (groupMaps) {
+  const totals = {}
+  const counts = {}
+  const present = {}
+  let maps = 0
+  let mapsWithData = 0
+  for (const groups of groupMaps) {
+    if (!groups || typeof groups !== 'object') continue
+    maps += 1
+    if (Object.keys(groups).length) mapsWithData += 1
+    for (const [name, val] of Object.entries(groups)) {
+      if (!(name in totals)) {
+        totals[name] = 0
+        counts[name] = 0
+        present[name] = 0
+      }
+      present[name] += 1
+      const v = toFiniteOrNull(val)
+      if (v === null) continue
+      totals[name] += v
+      counts[name] += 1
+    }
+  }
+  return { totals, counts, present, maps, mapsWithData }
+}
+
 // Each group averages the hours it reported in, as the store averaged its samples; an
-// hour without a group map (no data) is skipped rather than counted as zero.
+// hour without a group map (no data) is skipped rather than counted as zero, and so is a
+// missing sample inside one. (The shared addBucketValues/addBucketCounts also feed the
+// consumption rollups, so the grouped hashrate path keeps its own sums.)
 function rollupLocalGroupedHashrate (hourly, bucketing) {
   return groupLocalBuckets(hourly, bucketing).map(({ ts, timeRange, entries }) => {
-    let counts = null
-    let total = null
-    for (const { hashrateMhs } of entries) {
-      if (!hashrateMhs || typeof hashrateMhs !== 'object') continue
-      counts = addBucketCounts(counts, hashrateMhs)
-      total = addBucketValues(total, hashrateMhs)
-    }
-    return { ts, timeRange, hashrateMhs: total ? averageBucketValues(total, counts) : null }
+    const { totals, counts, maps } = sumGroupSamples(entries.map(({ hashrateMhs }) => hashrateMhs))
+    // null only when no hour had a group map at all; hours with empty maps give {}, as
+    // the 1h path returns them.
+    const hashrateMhs = maps
+      ? Object.fromEntries(Object.keys(totals).map((name) => [name, safeDiv(totals[name], counts[name])]))
+      : null
+    return { ts, timeRange, hashrateMhs }
   })
 }
 
 function calculateGroupedHashrateSummary (log, groupBy) {
   if (!log.length) return { avgHashrateMhs: null }
 
-  const groupTotals = {}
-  const groupCounts = {}
+  // A missing sample is skipped, not counted as 0: it must neither drag the group's average
+  // down nor make a group with no readings look like a unit that was down. A group seen only
+  // with missing samples is still listed, with a null average.
+  const { totals, counts, present, mapsWithData } = sumGroupSamples(log.map((entry) => entry.hashrateMhs))
 
-  for (const entry of log) {
-    const hashrate = entry.hashrateMhs
-    if (typeof hashrate === 'object' && hashrate !== null) {
-      for (const [name, val] of Object.entries(hashrate)) {
-        const v = Number(val) || 0
-        groupTotals[name] = (groupTotals[name] || 0) + v
-        groupCounts[name] = (groupCounts[name] || 0) + 1
-      }
-    }
-  }
-
+  // Site average: each group's average, weighted by the share of the entries with data that
+  // the group was present in (its key exists, missing sample or not):
+  //   siteAvg = Σ avg[g] × present[g] / entriesWithData
+  // A missing sample is not a 0 (the group's average skips it, and its presence still counts),
+  // an entry with no group map, or an empty one, is not counted at all, and a group that only exists for part
+  // of the range (miners moved, a container or phase group added mid-range) contributes only
+  // for the part it existed. When every group is present throughout, this is simply the sum
+  // of the group averages. Null when no group has a reading.
   const byGroup = {}
-  let siteTotal = 0
-  for (const [name, total] of Object.entries(groupTotals)) {
-    byGroup[name] = { avgHashrateMhs: safeDiv(total, groupCounts[name]) }
-    siteTotal += total
+  let siteAvg = null
+  for (const [name, total] of Object.entries(totals)) {
+    const avg = safeDiv(total, counts[name])
+    byGroup[name] = { avgHashrateMhs: avg }
+    if (avg !== null) siteAvg = (siteAvg ?? 0) + (avg * present[name]) / mapsWithData
   }
 
   return {
-    avgHashrateMhs: safeDiv(siteTotal, log.length),
+    avgHashrateMhs: siteAvg,
     groupedBy: byGroup
   }
 }
@@ -943,8 +991,9 @@ const MANUAL_CONSUMPTION_FIELD = 'totalConsumptionMWh'
 // Meter ids are matched loosely: config may say 'CCM' for the 'ccm' by-meter key.
 const normalizeMeterKey = (id) => String(id).toLowerCase().replace(/[^a-z0-9]/g, '')
 
-// Manual MWh per hour start from the DCS worker's consumption log. Hours whose
-// value was never entered (or was cleared) are absent, not zero.
+// MWh per hour start of the manually logged load, as /auth/energy/consumption
+// serves it: the value entered on the DCS worker's consumption log, or the
+// automatic reading of an hour with none. Hours with neither are absent, not zero.
 async function fetchManualConsumptionByHour (ctx, start, end) {
   const records = await getEnergyConsumption(ctx, { query: { start, end } })
   const byHour = new Map()
@@ -969,7 +1018,8 @@ async function fetchMeterPowerByHour (ctx, req, meterKey) {
 
 /**
  * Consumption of one phase, built hour by hour and then rolled up like the
- * site series. A `manual` phase is the hourly MWh logged on the DCS worker; a
+ * site series. A `manual` phase is the hourly MWh logged on the DCS worker,
+ * with the automatic reading filling the hours nobody entered; a
  * `remainder` phase is its meter minus those manual entries, since the
  * manually logged load is fed through that meter. A `remainder` hour with no
  * manual entry reads that entry as 0 (the meter is still the phase's own load
@@ -2108,7 +2158,8 @@ const INVENTORY_AGGR_FIELDS = {
   [AGGR_FIELDS.MINER_INVENTORY_LOCATION]: 1,
   [AGGR_FIELDS.SPARE_PARTS_CNT]: 1,
   [AGGR_FIELDS.SPARE_PART_INVENTORY_STATUS]: 1,
-  [AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION]: 1
+  [AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION]: 1,
+  [AGGR_FIELDS.SEATED_PARTS_TANK]: 1
 }
 
 async function getInventorySummary (ctx, req) {
@@ -2131,6 +2182,8 @@ function processInventorySummary (results) {
   const miners = { byStatus: {}, byLocation: {} }
   const spareParts = {}
   for (const type of SPARE_PART_TYPES) spareParts[type] = { total: 0, byStatus: {}, byLocation: {} }
+  const seatedParts = {}
+  for (const type of SPARE_PART_TYPES) seatedParts[type] = { total: 0, byTank: {} }
 
   for (const orkResult of results) {
     const minerEntry = extractKeyEntry(orkResult, 0)
@@ -2145,10 +2198,15 @@ function processInventorySummary (results) {
       spareParts[type].total += Number(entry[AGGR_FIELDS.SPARE_PARTS_CNT]) || 0
       mergeGroupedField(spareParts[type].byStatus, entry[AGGR_FIELDS.SPARE_PART_INVENTORY_STATUS])
       mergeGroupedField(spareParts[type].byLocation, entry[AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION])
+      mergeGroupedField(seatedParts[type].byTank, entry[AGGR_FIELDS.SEATED_PARTS_TANK])
     })
   }
 
-  return { miners, spareParts }
+  for (const seated of Object.values(seatedParts)) {
+    seated.total = Object.values(seated.byTank).reduce((sum, count) => sum + (Number(count) || 0), 0)
+  }
+
+  return { miners, spareParts, seatedParts }
 }
 
 const MINERS_BY_TYPE_AGGR_FIELDS = {

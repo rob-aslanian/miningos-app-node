@@ -5,9 +5,12 @@ const {
   WORKER_TAGS,
   RPC_METHODS,
   ELECTRICITY_EXT_DATA_KEYS,
+  CONSUMPTION_EXT_DATA_KEYS,
   LOG_FIELDS,
   AGGR_FIELDS,
   HISTORICAL_LOG_TYPES,
+  CONSUMPTION_FIELDS,
+  CONSUMPTION_SOURCES,
   LOCKED_TIMEZONE_DEFAULT,
   ENDPOINTS
 } = require('../../constants')
@@ -195,24 +198,92 @@ const setForecastOverrideHistory = async (ctx, req) => {
 const getSiteTimezone = (ctx) =>
   assertTimezone(ctx.conf?.featureConfig?.lockedTimezone || LOCKED_TIMEZONE_DEFAULT)
 
-// Records for [start, end] from the DCS worker's consumption log, ascending by ts.
-// The same hour can come back from several orks/racks; the latest write wins.
-const getEnergyConsumption = async (ctx, req) => {
-  const { start, end } = req.query
-  const results = await ctx.dataProxy.requestDataMap(
-    RPC_METHODS.GET_HISTORICAL_LOGS,
-    { logType: HISTORICAL_LOG_TYPES.CONSUMPTION, type: WORKER_TYPES.DCS, start, end }
-  )
-
+// One record per hour out of the per-ork results. The same hour can come back
+// from several orks/racks; the latest write wins. Records failing isUsable are
+// skipped before that pick, so they never displace a usable one.
+const latestRecordsByTs = (results, isUsable = () => true) => {
   const byTs = new Map()
   for (const orkResult of results) {
     for (const entry of Array.isArray(orkResult) ? orkResult : [orkResult]) {
-      if (!entry || !Number.isFinite(entry.ts)) continue
+      if (!entry || !Number.isFinite(entry.ts) || !isUsable(entry)) continue
       const prev = byTs.get(entry.ts)
       if (!prev || (entry.updatedAt || 0) > (prev.updatedAt || 0)) byTs.set(entry.ts, entry)
     }
   }
-  return [...byTs.values()].sort((a, b) => a.ts - b.ts)
+  return byTs
+}
+
+const isConsumptionValue = (val) => typeof val === 'number' && Number.isFinite(val) && val >= 0
+
+// Hours entered by operators, from the DCS worker's consumption log.
+const fetchManualConsumption = async (ctx, start, end) => {
+  const results = await ctx.dataProxy.requestDataMap(
+    RPC_METHODS.GET_HISTORICAL_LOGS,
+    { logType: HISTORICAL_LOG_TYPES.CONSUMPTION, type: WORKER_TYPES.DCS, start, end }
+  )
+  return latestRecordsByTs(results)
+}
+
+// Hours read automatically from the container by the consumption worker. They only
+// fill what was not entered by hand, so a site without that worker, or a failed
+// read, serves the manual hours alone. Hours off the site's hour grid cannot be
+// matched to a manual hour and are left out.
+const fetchAutoConsumption = async (ctx, start, end) => {
+  let results
+  try {
+    results = await ctx.dataProxy.requestDataMap(
+      RPC_METHODS.GET_WRK_EXT_DATA,
+      { type: WORKER_TYPES.CONSUMPTION, query: { key: CONSUMPTION_EXT_DATA_KEYS.HOURLY, start, end } }
+    )
+  } catch (err) {
+    console.error(new Date().toISOString(), 'ERR_CONSUMPTION_AUTO_READ', err.message)
+    return new Map()
+  }
+
+  const timezone = getSiteTimezone(ctx)
+  return latestRecordsByTs(results, (entry) =>
+    entry.ts >= start && entry.ts <= end && isLocalHourStart(entry.ts, timezone) &&
+    CONSUMPTION_FIELDS.some(field => isConsumptionValue(entry[field])))
+}
+
+// An hour as served: every value entered by hand is kept, and a value that was
+// never entered (or was cleared) is taken from the automatic reading when there
+// is one. A cleared value with no automatic reading stays null.
+const mergeConsumptionRecord = (ts, manual, auto) => {
+  const merged = { ts }
+  let fromManual = 0
+  let fromAuto = 0
+
+  for (const field of CONSUMPTION_FIELDS) {
+    if (isConsumptionValue(manual?.[field])) {
+      merged[field] = manual[field]
+      fromManual++
+    } else if (isConsumptionValue(auto?.[field])) {
+      merged[field] = auto[field]
+      fromAuto++
+    } else if (manual && manual[field] !== undefined) {
+      merged[field] = manual[field]
+    }
+  }
+
+  merged.updatedAt = Math.max(manual?.updatedAt || 0, (fromAuto && auto.updatedAt) || 0)
+  if (fromAuto) merged.source = fromManual ? CONSUMPTION_SOURCES.MIXED : CONSUMPTION_SOURCES.AUTO
+  else merged.source = CONSUMPTION_SOURCES.MANUAL
+  return merged
+}
+
+// Hourly consumption records for [start, end], ascending by ts: the hours entered
+// by operators combined with the hours read automatically from the container,
+// with the entered values taking priority.
+const getEnergyConsumption = async (ctx, req) => {
+  const { start, end } = req.query
+  const [manualByTs, autoByTs] = await Promise.all([
+    fetchManualConsumption(ctx, start, end),
+    fetchAutoConsumption(ctx, start, end)
+  ])
+
+  const hours = [...new Set([...manualByTs.keys(), ...autoByTs.keys()])].sort((a, b) => a - b)
+  return hours.map(ts => mergeConsumptionRecord(ts, manualByTs.get(ts), autoByTs.get(ts)))
 }
 
 // Patches hourly consumption on the DCS worker: each entry replaces only the values

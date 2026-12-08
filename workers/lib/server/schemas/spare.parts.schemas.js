@@ -1,5 +1,7 @@
 'use strict'
 
+const { SPARE_PART_SCOPES } = require('../../constants')
+
 const register = {
   body: {
     type: 'object',
@@ -95,9 +97,18 @@ const list = {
       q: { type: 'string', minLength: 1, maxLength: 200 },
       location: { type: 'string', minLength: 1, maxLength: 100 },
       status: { type: 'string', minLength: 1, maxLength: 100 },
+      scope: { type: 'string', enum: Object.values(SPARE_PART_SCOPES) },
       overwriteCache: { type: 'boolean' }
     }
   }
 }
 
-module.exports = { register, registerBatch, list, update, repairHistory }
+const hbmContainerView = {
+  querystring: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {}
+  }
+}
+
+module.exports = { register, registerBatch, list, update, repairHistory, hbmContainerView }

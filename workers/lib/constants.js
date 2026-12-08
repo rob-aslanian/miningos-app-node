@@ -61,15 +61,33 @@ const POOL_REVENUE_FIELDS = ['balance', 'unsettled', 'revenue_24h', 'estimated_t
 
 const WORK_ORDER_THING_TYPE = 'inventory-work_order'
 
-const WORK_ORDER_TYPES = { REGISTER: 1, MOVE: 2, MICROBT_MINER: 3, MICROBT_NON_MINER: 4 }
+const WORK_ORDER_TYPES = { REGISTER: 1, MOVE: 2, MICROBT_MINER: 3, MICROBT_NON_MINER: 4, HBM: 5 }
+const WORK_ORDER_REPAIR_TYPES = [WORK_ORDER_TYPES.MICROBT_MINER, WORK_ORDER_TYPES.MICROBT_NON_MINER, WORK_ORDER_TYPES.HBM]
+const WORK_ORDER_HBM_DEVICE_TYPES = ['psu', 'hashboard', 'controller']
+const MINER_PART_THING_TYPE = 'inventory-miner_part'
+const HBM_VENDOR_EXEMPT_PART_TYPES = ['psu']
+const HBM_CONFIG_CACHE_MS = 30 * 1000
+const SPARE_PART_SCOPES = { HBM: 'hbm', STANDARD: 'standard' }
 const WORK_ORDER_TERMINAL_STATUSES = ['closed', 'cancelled']
 const WORK_ORDER_NOTE_KIND = 'note'
 const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller']
-const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'emca.container', 'scrapped', 'disposed', 'unknown']
+const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'acme.container', 'scrapped', 'disposed', 'unknown']
 const MINER_ROOM_LOCATION = 'miner.room'
 const MAINTENANCE_CONTAINER = 'maintenance'
 const SPARE_PART_INITIAL_LOCATION = 'site.warehouse'
 const IN_OPERATION_STATUS = 'in_operation'
+const FAULTY_STATUS = 'faulty'
+const RACK_VALIDATION_ERRORS = [
+  'ERR_PART_POS_REQUIRED',
+  'ERR_PART_POS_INVALID',
+  'ERR_PART_POS_NOT_ALLOWED',
+  'ERR_PART_POS_OCCUPIED',
+  'ERR_PART_TANK_VENDOR_MISMATCH',
+  'ERR_WO_CLOSE_ISSUE_REQUIRED',
+  'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED',
+  'ERR_WO_CLOSE_REMARKS_REQUIRED',
+  'ERR_WO_LOCKED'
+]
 const FILE_TYPES = { WORK_ORDER: 'work_order' }
 const WORK_ORDER_ACTION_WAIT_ATTEMPTS = 8
 const WORK_ORDER_ACTION_WAIT_MS = 1000
@@ -193,6 +211,8 @@ const ENDPOINTS = {
   // Metrics endpoints
   METRICS_HASHRATE: '/auth/metrics/hashrate',
   METRICS_POOL_HASHRATE: '/auth/metrics/pool-hashrate',
+  METRICS_POOL_HASHRATE_LIVE: '/auth/metrics/pool-hashrate/live',
+  METRICS_CONSUMPTION_LIVE: '/auth/metrics/consumption/live',
   METRICS_CONSUMPTION: '/auth/metrics/consumption',
   METRICS_EFFICIENCY: '/auth/metrics/efficiency',
   METRICS_MINER_STATUS: '/auth/metrics/miner-status',
@@ -255,11 +275,13 @@ const ENDPOINTS = {
   WORK_ORDER_CLOSE: '/auth/work-orders/:id/close',
   WORK_ORDER_CANCEL: '/auth/work-orders/:id/cancel',
   WORK_ORDER_REOPEN: '/auth/work-orders/:id/reopen',
+  WORK_ORDER_REPLACE_PART: '/auth/work-orders/:id/replace-part',
   // Spare Part endpoints
   SPARE_PARTS: '/auth/spare-parts',
   SPARE_PARTS_BATCH: '/auth/spare-parts/batch',
   SPARE_PART_BY_ID: '/auth/spare-parts/:id',
   SPARE_PART_REPAIR_HISTORY: '/auth/spare-parts/:id/repair-history',
+  INVENTORY_HBM_CONTAINER_VIEW: '/auth/inventory/hbm/container-view',
   // Work Order export
   WORK_ORDER_EXPORT: '/auth/work-orders/:id/export',
   WORK_ORDER_EXPORT_RMA: '/auth/work-orders/export/rma',
@@ -370,7 +392,9 @@ const WORKER_TYPES = {
   INVENTORY: 'inventory',
   // The Siemens DCS worker registers its thing type as 'dcs-siemens'
   // (WrkDCSBase 'dcs' + '-siemens'); the stat log is tailed by this type.
-  DCS: 'dcs-siemens'
+  DCS: 'dcs-siemens',
+  // The ACME consumption worker registers its rack as 'consumption-acme'.
+  CONSUMPTION: 'consumption'
 }
 
 // Historical log types owned by specific workers (served via getHistoricalLogs /
@@ -387,6 +411,14 @@ const CONSUMPTION_FIELDS = [
   'rectifier1ConsumptionMWh',
   'rectifier2ConsumptionMWh'
 ]
+
+// Where an hour's served consumption values come from: entered by an operator,
+// read automatically from the container, or a mix of both.
+const CONSUMPTION_SOURCES = {
+  MANUAL: 'manual',
+  AUTO: 'auto',
+  MIXED: 'mixed'
+}
 
 // Spare parts are inventory things tagged t-inventory-miner_part-<type>
 const SPARE_PART_TYPES = ['controller', 'hashboard', 'psu']
@@ -494,7 +526,8 @@ const LOG_KEYS = {
   STAT_30M: 'stat-30m',
   STAT_1D: 'stat-1D',
   STAT_POSITION_1D: 'stat-position-1D',
-  ENERGY_1H: 'energy-1h'
+  ENERGY_1H: 'energy-1h',
+  POWER_10S: 'power-10s'
 }
 
 const WORKER_TAGS = {
@@ -795,7 +828,8 @@ const AGGR_FIELDS = {
   MINER_INVENTORY_LOCATION: 'miner_inventory_location_group_cnt_aggr',
   SPARE_PARTS_CNT: 'spare_parts_cnt_aggr',
   SPARE_PART_INVENTORY_STATUS: 'spare_part_inventory_status_group_cnt_aggr',
-  SPARE_PART_INVENTORY_LOCATION: 'spare_part_inventory_location_group_cnt_aggr'
+  SPARE_PART_INVENTORY_LOCATION: 'spare_part_inventory_location_group_cnt_aggr',
+  SEATED_PARTS_TANK: 'seated_parts_tank_group_cnt_aggr'
 }
 
 const PERIOD_TYPES = {
@@ -809,7 +843,8 @@ const MINERPOOL_EXT_DATA_KEYS = {
   TRANSACTIONS: 'transactions',
   STATS: 'stats',
   STATS_HISTORY: 'stats-history',
-  HASHRATE_HISTORY: 'hashrate-history'
+  HASHRATE_HISTORY: 'hashrate-history',
+  HASHRATE_1M: 'hashrate-1m'
 }
 
 const MEMPOOL_EXT_DATA_KEYS = {
@@ -832,6 +867,20 @@ const POOL_HASHRATE_INTERVALS_MS = {
   '3h': 3 * 60 * 60 * 1000
 }
 
+const REALTIME_CHARTS = {
+  HOUR_MS: 60 * 60 * 1000,
+  MAX_LOOKBACK_HOURS: 72,
+  RETENTION_MS: 72 * 60 * 60 * 1000,
+  WINDOW_MS: 10 * 1000,
+  CONSUMPTION_REFRESH_MS: 5 * 1000,
+  CONSUMPTION_CHUNK_MS: 6 * 60 * 60 * 1000,
+  HASHRATE_INTERVAL_MS: 60 * 1000,
+  HASHRATE_REFRESH_MS: 15 * 1000,
+  HASHRATE_CHUNK_MS: 24 * 60 * 60 * 1000,
+  HASHRATE_REFETCH_MS: 3 * 60 * 1000,
+  POOL_TYPE: 'ocean'
+}
+
 const ELECTRICITY_EXT_DATA_KEYS = {
   FORECAST: 'forecast',
   FORECAST_SETTINGS: 'forecastSettings',
@@ -840,6 +889,10 @@ const ELECTRICITY_EXT_DATA_KEYS = {
   AVAIL_ENERGY_HISTORY: 'availableEnergyHistory',
   FORECAST_OVERRIDE: 'forecastOverride',
   FORECAST_OVERRIDE_HISTORY: 'forecastOverrideHistory'
+}
+
+const CONSUMPTION_EXT_DATA_KEYS = {
+  HOURLY: 'consumption-1h'
 }
 
 const NON_METRIC_KEYS = [
@@ -924,7 +977,8 @@ const TAIL_LOG_BUCKET_MS = {
   'stat-3h': 3 * 60 * 60 * 1000,
   'stat-1D': 24 * 60 * 60 * 1000,
   'stat-position-1D': 24 * 60 * 60 * 1000,
-  'energy-1h': 60 * 60 * 1000
+  'energy-1h': 60 * 60 * 1000,
+  'power-10s': 10 * 1000
 }
 
 // The one stat key with no fixed bucket width: stat-rtd holds the latest sample
@@ -1486,6 +1540,7 @@ module.exports = {
   LOCKED_TIMEZONE_DEFAULT,
   HISTORICAL_LOG_TYPES,
   CONSUMPTION_FIELDS,
+  CONSUMPTION_SOURCES,
   STATUS_CODES,
   RPC_TIMEOUT,
   RPC_CONCURRENCY_LIMIT,
@@ -1518,6 +1573,7 @@ module.exports = {
   PRICE_BUCKET_MS,
   POOL_REBATE_SOURCES,
   POOL_HASHRATE_INTERVALS_MS,
+  REALTIME_CHARTS,
   NON_METRIC_KEYS,
   BTC_SATS,
   RANGE_BUCKETS,
@@ -1565,8 +1621,16 @@ module.exports = {
   COOLING_METRICS_AGGR_FIELDS,
   LOG_FIELDS,
   ELECTRICITY_EXT_DATA_KEYS,
+  CONSUMPTION_EXT_DATA_KEYS,
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
+  WORK_ORDER_REPAIR_TYPES,
+  WORK_ORDER_HBM_DEVICE_TYPES,
+  MINER_PART_THING_TYPE,
+  HBM_VENDOR_EXEMPT_PART_TYPES,
+  HBM_CONFIG_CACHE_MS,
+  SPARE_PART_SCOPES,
+  RACK_VALIDATION_ERRORS,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
   WORK_ORDER_VALID_DEVICE_TYPES,
@@ -1574,6 +1638,7 @@ module.exports = {
   MINER_ROOM_LOCATION,
   MAINTENANCE_CONTAINER,
   IN_OPERATION_STATUS,
+  FAULTY_STATUS,
   SPARE_PART_INITIAL_LOCATION,
   FILE_TYPES,
   WORK_ORDER_ACTION_WAIT_ATTEMPTS,

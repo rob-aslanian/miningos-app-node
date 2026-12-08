@@ -7,9 +7,26 @@ const {
   WORK_ORDER_TYPES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_VALID_DEVICE_TYPES,
+  WORK_ORDER_HBM_DEVICE_TYPES,
   SPARE_PART_INITIAL_LOCATION
 } = require('../../constants')
 const { getWorkOrderRackId } = require('../lib/work.orders')
+const { assertRegistrationsFit, seatOf, getHbmConfig, scopeClause, buildContainerView, MINER_PART_TAG } = require('../lib/hbm')
+
+function _partIdentifier (info) {
+  if (info.serialNum && typeof info.serialNum === 'string') return info.serialNum
+  if (info.deviceType === 'controller' && info.macAddress && typeof info.macAddress === 'string') return info.macAddress
+  return null
+}
+
+function _registerMove (partInfo) {
+  const toPos = WORK_ORDER_HBM_DEVICE_TYPES.includes(partInfo.deviceType) ? seatOf({ info: partInfo }) : null
+  return {
+    fromLocation: null,
+    toLocation: partInfo.location,
+    ...(toPos !== null ? { toPos } : {})
+  }
+}
 
 function _pushErrors (results) {
   return (results || []).flatMap(r => r?.errors || [])
@@ -179,7 +196,8 @@ async function registerSparePart (ctx, req) {
     err.statusCode = 400
     throw err
   }
-  if (!info.serialNum || typeof info.serialNum !== 'string') {
+  const identifier = _partIdentifier(info)
+  if (!identifier) {
     const err = new Error('ERR_SERIAL_NUM_REQUIRED')
     err.statusCode = 400
     throw err
@@ -198,19 +216,20 @@ async function registerSparePart (ctx, req) {
     ...info,
     location: info.location ?? SPARE_PART_INITIAL_LOCATION
   }
+  await assertRegistrationsFit(ctx, [{ id: partId, deviceType, info: partInfo }])
+
   const woInfo = {
     type: WORK_ORDER_TYPES.REGISTER,
     deviceType,
     deviceModel: info.deviceModel,
-    deviceIdentifier: info.serialNum,
+    deviceIdentifier: identifier,
     createdBy: voter,
     createdAt: ts,
     ...(info.notes ? { notes: info.notes } : {}),
     ...(info.assignedTo ? { assignedTo: info.assignedTo } : {}),
     partsMoves: [{
       partId,
-      fromLocation: null,
-      toLocation: SPARE_PART_INITIAL_LOCATION,
+      ..._registerMove(partInfo),
       role: 'register',
       ts,
       user: voter
@@ -258,7 +277,7 @@ async function registerSparePartsBatch (ctx, req) {
       err.statusCode = 400
       throw err
     }
-    if (!part.serialNum || typeof part.serialNum !== 'string') {
+    if (!_partIdentifier(part)) {
       const err = new Error('ERR_SERIAL_NUM_REQUIRED')
       err.statusCode = 400
       throw err
@@ -280,6 +299,9 @@ async function registerSparePartsBatch (ctx, req) {
     if (note) partInfo.notes = note
     return { partId: randomUUID(), part, partInfo }
   })
+  await assertRegistrationsFit(ctx, prepared.map(({ partId, part, partInfo }) => ({
+    id: partId, deviceType: part.deviceType, info: partInfo
+  })))
 
   const woId = randomUUID()
   const [summary] = prepared
@@ -287,18 +309,17 @@ async function registerSparePartsBatch (ctx, req) {
     type: WORK_ORDER_TYPES.REGISTER,
     deviceType: summary.part.deviceType,
     deviceModel: summary.part.deviceModel,
-    deviceIdentifier: summary.part.serialNum,
+    deviceIdentifier: _partIdentifier(summary.part),
     deviceCount: prepared.length,
     createdBy: voter,
     createdAt: ts,
     ...(summary.part.assignedTo ? { assignedTo: summary.part.assignedTo } : {}),
-    partsMoves: prepared.map(({ partId, part }) => ({
+    partsMoves: prepared.map(({ partId, part, partInfo }) => ({
       partId,
       deviceType: part.deviceType,
       deviceModel: part.deviceModel,
-      deviceIdentifier: part.serialNum,
-      fromLocation: null,
-      toLocation: SPARE_PART_INITIAL_LOCATION,
+      deviceIdentifier: _partIdentifier(part),
+      ..._registerMove(partInfo),
       role: 'register',
       ts,
       user: voter
@@ -376,8 +397,16 @@ async function _computeLinkedWoCounts (ctx, partIds) {
   return counts
 }
 
+async function _applyScope (ctx, query, scope) {
+  if (!scope) return query
+  const clause = scopeClause(await getHbmConfig(ctx), scope)
+  if (!clause) return query
+  return { ...query, $and: [...(Array.isArray(query.$and) ? query.$and : []), clause] }
+}
+
 async function listSpareParts (ctx, req) {
-  const result = await listThingsWithCount(ctx, _buildSparePartQuery(req.query), {
+  const query = await _applyScope(ctx, _buildSparePartQuery(req.query), req.query.scope)
+  const result = await listThingsWithCount(ctx, query, {
     offset: req.query.offset ?? 0,
     limit: req.query.limit ?? 100,
     sort: req.query.sort && parseJsonQueryParam(req.query.sort, 'ERR_SORT_INVALID_JSON'),
@@ -425,4 +454,19 @@ async function getRepairHistory (ctx, req) {
   }
 }
 
-module.exports = { registerSparePart, registerSparePartsBatch, listSpareParts, updateSparePart, getRepairHistory }
+async function getHbmContainerView (ctx) {
+  const hbm = await getHbmConfig(ctx)
+  if (!hbm) {
+    const err = new Error('ERR_HBM_NOT_CONFIGURED')
+    err.statusCode = 404
+    throw err
+  }
+
+  const results = await ctx.dataProxy.requestDataAllPages('listThings', {
+    query: { tags: MINER_PART_TAG, 'info.location': hbm.location },
+    fields: { id: 1, code: 1, type: 1, rack: 1, 'info.location': 1, 'info.pos': 1, 'info.subType': 1, 'info.serialNum': 1, 'info.macAddress': 1, 'info.status': 1 }
+  })
+  return buildContainerView(hbm, flattenRpcResults(results))
+}
+
+module.exports = { registerSparePart, registerSparePartsBatch, listSpareParts, updateSparePart, getRepairHistory, getHbmContainerView }

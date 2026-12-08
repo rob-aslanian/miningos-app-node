@@ -10,6 +10,8 @@ const {
 const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
+  WORK_ORDER_REPAIR_TYPES,
+  WORK_ORDER_HBM_DEVICE_TYPES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
   WORK_ORDER_VALID_DEVICE_TYPES,
@@ -29,6 +31,16 @@ const {
   assertActionApplied,
   assertActionsExecuted,
 } = require("../lib/work.orders");
+const { changeWorkOrderPart } = require("./work.order.part.handlers");
+const {
+  getHbmConfig,
+  resolveTankMove,
+  assertPlacementsFree,
+  seatOf,
+  isHbmPart,
+  isSeated,
+  partKind,
+} = require("../lib/hbm");
 
 async function _resolvePartByIdentifier(ctx, identifier) {
   const results = await ctx.dataProxy.requestData("listThings", {
@@ -150,11 +162,21 @@ async function _moveAttachedParts(
 
   const moves = [];
   for (const part of parts) {
-    const partResults = await submitWorkOrderAction(ctx, req, 'updateThing', {
-      id: part.id,
-      info: { location: toLocation, workOrderId: woId }
-    }, part.rack, { elevateRackWrite: part.type })
-    assertActionApplied(partResults, `ERR_ATTACHED_PART_MOVE_PUSH_FAILED:${part.id}`)
+    const partResults = await submitWorkOrderAction(
+      ctx,
+      req,
+      "updateThing",
+      {
+        id: part.id,
+        info: { location: toLocation, workOrderId: woId },
+      },
+      part.rack,
+      { elevateRackWrite: part.type },
+    );
+    assertActionApplied(
+      partResults,
+      `ERR_ATTACHED_PART_MOVE_PUSH_FAILED:${part.id}`,
+    );
     moves.push({
       partId: part.id,
       partCode: part.code,
@@ -194,6 +216,36 @@ function _buildReplacementMove(replacement, part, voter, ts) {
   };
 }
 
+function _assertHbmDeviceType(type, deviceType) {
+  if (
+    type === WORK_ORDER_TYPES.HBM &&
+    !WORK_ORDER_HBM_DEVICE_TYPES.includes(deviceType)
+  ) {
+    throw _badRequest("ERR_INVALID_DEVICE_TYPE");
+  }
+}
+
+async function _hbmWorkOrderSeat(ctx, deviceType, part) {
+  const hbm = await getHbmConfig(ctx);
+  if (!isHbmPart(hbm, part)) throw _badRequest("ERR_WO_HBM_PART_REQUIRED");
+  if (partKind(part) !== deviceType)
+    throw _badRequest("ERR_INVALID_DEVICE_TYPE");
+  return isSeated(hbm, part) ? seatOf(part) : null;
+}
+
+function _seatTrail(tank) {
+  return tank ? { fromPos: tank.fromPos, toPos: tank.toPos } : {};
+}
+
+function _registerMove(part) {
+  const toPos = partKind(part) ? seatOf(part) : null;
+  return {
+    fromLocation: null,
+    toLocation: part.info?.location ?? SPARE_PART_INITIAL_LOCATION,
+    ...(toPos !== null ? { toPos } : {}),
+  };
+}
+
 async function createWorkOrder(ctx, req) {
   const { type, deviceType, deviceIdentifier } = req.body;
 
@@ -202,6 +254,8 @@ async function createWorkOrder(ctx, req) {
     err.statusCode = 400;
     throw err;
   }
+
+  _assertHbmDeviceType(type, deviceType);
 
   const voter = req._info.user.metadata.email;
   const woId = randomUUID();
@@ -213,15 +267,16 @@ async function createWorkOrder(ctx, req) {
     createdAt: Date.now(),
   };
 
-  if (
-    type === WORK_ORDER_TYPES.MICROBT_MINER ||
-    type === WORK_ORDER_TYPES.MICROBT_NON_MINER
-  ) {
+  if (WORK_ORDER_REPAIR_TYPES.includes(type)) {
     const part = await _resolvePartByIdentifier(ctx, deviceIdentifier);
     if (!part) {
       const err = new Error("ERR_PART_NOT_FOUND");
       err.statusCode = 400;
       throw err;
+    }
+    if (type === WORK_ORDER_TYPES.HBM) {
+      const devicePos = await _hbmWorkOrderSeat(ctx, deviceType, part);
+      if (devicePos !== null) info.devicePos = devicePos;
     }
     if (part.code) info.deviceCode = part.code;
     info.partsMoves = [
@@ -240,8 +295,15 @@ async function createWorkOrder(ctx, req) {
       },
     ];
     if (info.deviceStatus) {
-      const partResults = await submitWorkOrderAction(ctx, req, 'updateThing', { id: part.id, info: { status: info.deviceStatus, workOrderId: woId } }, part.rack, { elevateRackWrite: part.type })
-      assertActionApplied(partResults, 'ERR_PART_MOVE_PUSH_FAILED')
+      const partResults = await submitWorkOrderAction(
+        ctx,
+        req,
+        "updateThing",
+        { id: part.id, info: { status: info.deviceStatus, workOrderId: woId } },
+        part.rack,
+        { elevateRackWrite: part.type },
+      );
+      assertActionApplied(partResults, "ERR_PART_MOVE_PUSH_FAILED");
     }
   } else if (type === WORK_ORDER_TYPES.REGISTER) {
     const part = await _resolvePartByIdentifier(ctx, deviceIdentifier);
@@ -255,8 +317,7 @@ async function createWorkOrder(ctx, req) {
       {
         partId: part.id,
         partCode: part.code,
-        fromLocation: null,
-        toLocation: SPARE_PART_INITIAL_LOCATION,
+        ..._registerMove(part),
         role: "register",
         ts: Date.now(),
         user: voter,
@@ -269,10 +330,21 @@ async function createWorkOrder(ctx, req) {
       err.statusCode = 400;
       throw err;
     }
+    const hbm = await getHbmConfig(ctx);
+    const tank = resolveTankMove(
+      hbm,
+      part,
+      info.location,
+      info.pos,
+      info.deviceStatus,
+    );
     const placement =
       info.location != null
         ? _minerPlacementInfo(deviceType, info.location, info)
         : {};
+    if (tank?.entersTank)
+      await assertPlacementsFree(ctx, hbm, [{ part, pos: tank.toPos }]);
+    const toStatus = tank ? tank.status : (info.deviceStatus ?? null);
     const replacement = info.replacementIdentifier
       ? await _resolveReplacement(ctx, {
           type,
@@ -293,7 +365,7 @@ async function createWorkOrder(ctx, req) {
         fromLocation: part.info?.location ?? null,
         toLocation: info.location ?? null,
         fromStatus: part.info?.status ?? null,
-        toStatus: info.deviceStatus ?? null,
+        toStatus,
         ...(deviceType === "miner"
           ? {
               fromContainer: part.info?.container ?? null,
@@ -301,7 +373,7 @@ async function createWorkOrder(ctx, req) {
               toContainer: placement.container ?? null,
               toPos: placement.pos ?? null,
             }
-          : {}),
+          : _seatTrail(tank)),
         role: "move",
         ts,
         user: voter,
@@ -310,27 +382,49 @@ async function createWorkOrder(ctx, req) {
     // Move WOs auto-close, so the relocation has to happen here or it never will.
     // The part rack rejects a location change that omits workOrderId (ERR_PART_MOVE_REQUIRES_WO).
     if (info.location != null) {
-      const partResults = await submitWorkOrderAction(ctx, req, 'updateThing', {
-        id: part.id,
-        info: {
-          location: info.location,
-          workOrderId: woId,
-          ...(info.deviceStatus ? { status: info.deviceStatus } : {}),
-          ...placement
-        }
-      }, part.rack, { elevateRackWrite: part.type })
-      assertActionApplied(partResults, 'ERR_PART_MOVE_PUSH_FAILED')
-      info.partsMoves.push(...await _moveAttachedParts(ctx, req, {
-        miner: part, deviceType, toLocation: info.location, woId, voter, ts
-      }))
+      const partResults = await submitWorkOrderAction(
+        ctx,
+        req,
+        "updateThing",
+        {
+          id: part.id,
+          info: {
+            location: info.location,
+            workOrderId: woId,
+            ...(toStatus ? { status: toStatus } : {}),
+            ...placement,
+            ...tank?.info,
+          },
+        },
+        part.rack,
+        { elevateRackWrite: part.type },
+      );
+      assertActionApplied(partResults, "ERR_PART_MOVE_PUSH_FAILED");
+      info.partsMoves.push(
+        ...(await _moveAttachedParts(ctx, req, {
+          miner: part,
+          deviceType,
+          toLocation: info.location,
+          woId,
+          voter,
+          ts,
+        })),
+      );
     }
     if (replacement) {
-      info.partsMoves.push(_buildReplacementMove(replacement, part, voter, ts))
-      const replacementResults = await submitWorkOrderAction(ctx, req, 'updateThing', {
-        id: replacement.thing.id,
-        info: _replacementInfo(replacement, woId)
-      }, replacement.thing.rack, { elevateRackWrite: replacement.thing.type })
-      assertActionApplied(replacementResults, 'ERR_WO_REPLACEMENT_PUSH_FAILED')
+      info.partsMoves.push(_buildReplacementMove(replacement, part, voter, ts));
+      const replacementResults = await submitWorkOrderAction(
+        ctx,
+        req,
+        "updateThing",
+        {
+          id: replacement.thing.id,
+          info: _replacementInfo(replacement, woId),
+        },
+        replacement.thing.rack,
+        { elevateRackWrite: replacement.thing.type },
+      );
+      assertActionApplied(replacementResults, "ERR_WO_REPLACEMENT_PUSH_FAILED");
     }
   }
 
@@ -340,14 +434,23 @@ async function createWorkOrder(ctx, req) {
   // applied to the miner above. Keeping pos/container on the WO's own info
   // would make the thing base tag the WO onto the destination socket, where
   // container views would list it as a second device.
-  delete info.pos
-  delete info.container
-  delete info.subnet
+  delete info.pos;
+  delete info.container;
+  delete info.subnet;
 
-  return submitWorkOrderAction(ctx, req, 'registerThing', { id: woId, info })
+  return submitWorkOrderAction(ctx, req, "registerThing", { id: woId, info });
 }
 
-function _buildPartsMove(type, part, device, info, voter, ts, placement = {}) {
+function _buildPartsMove(
+  type,
+  part,
+  device,
+  info,
+  voter,
+  ts,
+  placement = {},
+  tank = null,
+) {
   const base = {
     partId: part.id,
     partCode: part.code,
@@ -357,19 +460,11 @@ function _buildPartsMove(type, part, device, info, voter, ts, placement = {}) {
     ts,
     user: voter,
   };
-  if (
-    type === WORK_ORDER_TYPES.MICROBT_MINER ||
-    type === WORK_ORDER_TYPES.MICROBT_NON_MINER
-  ) {
+  if (WORK_ORDER_REPAIR_TYPES.includes(type)) {
     return { ...base, role: "diagnosis" };
   }
   if (type === WORK_ORDER_TYPES.REGISTER) {
-    return {
-      ...base,
-      role: "register",
-      fromLocation: null,
-      toLocation: SPARE_PART_INITIAL_LOCATION,
-    };
+    return { ...base, role: "register", ..._registerMove(part) };
   }
   if (type === WORK_ORDER_TYPES.MOVE) {
     return {
@@ -378,7 +473,7 @@ function _buildPartsMove(type, part, device, info, voter, ts, placement = {}) {
       fromLocation: part.info?.location ?? null,
       toLocation: info.location ?? null,
       fromStatus: part.info?.status ?? null,
-      toStatus: info.deviceStatus ?? null,
+      toStatus: tank ? tank.status : (info.deviceStatus ?? null),
       ...(device.deviceType === "miner"
         ? {
             fromContainer: part.info?.container ?? null,
@@ -386,7 +481,7 @@ function _buildPartsMove(type, part, device, info, voter, ts, placement = {}) {
             toContainer: placement.container ?? null,
             toPos: placement.pos ?? null,
           }
-        : {}),
+        : _seatTrail(tank)),
     };
   }
   return null;
@@ -402,6 +497,11 @@ async function createWorkOrdersBatch(ctx, req) {
       err.statusCode = 400;
       throw err;
     }
+  }
+
+  if (type === WORK_ORDER_TYPES.HBM) {
+    if (devices.length !== 1) throw _badRequest("ERR_WO_HBM_SINGLE_PART_ONLY");
+    _assertHbmDeviceType(type, devices[0].deviceType);
   }
 
   const voter = req._info.user.metadata.email;
@@ -460,6 +560,15 @@ async function createWorkOrdersBatch(ctx, req) {
   const deviceCode = minerToRepair?.code ?? resolved[0]?.part.code;
   if (deviceCode) info.deviceCode = deviceCode;
 
+  if (type === WORK_ORDER_TYPES.HBM) {
+    const devicePos = await _hbmWorkOrderSeat(
+      ctx,
+      devices[0].deviceType,
+      resolved[0].part,
+    );
+    if (devicePos !== null) info.devicePos = devicePos;
+  }
+
   const movingIds = new Set(resolved.map((r) => r.part.id));
   const usedIds = new Set();
   for (const entry of resolved) {
@@ -475,12 +584,38 @@ async function createWorkOrdersBatch(ctx, req) {
     });
   }
 
+  const isMove = type === WORK_ORDER_TYPES.MOVE && info.location != null;
+  if (isMove) {
+    const hbm = await getHbmConfig(ctx);
+    for (const entry of resolved) {
+      entry.tank = resolveTankMove(
+        hbm,
+        entry.part,
+        info.location,
+        entry.device.pos,
+        info.deviceStatus,
+      );
+      entry.placement = _minerPlacementInfo(
+        entry.device.deviceType,
+        info.location,
+        entry.device,
+      );
+    }
+    const placements = resolved
+      .filter((entry) => entry.tank?.entersTank)
+      .map((entry) => ({ part: entry.part, pos: entry.tank.toPos }));
+    if (placements.length) await assertPlacementsFree(ctx, hbm, placements);
+  }
+
   const partsMoves = [];
-  for (const { device, part, replacement } of resolved) {
-    const placement =
-      type === WORK_ORDER_TYPES.MOVE && info.location != null
-        ? _minerPlacementInfo(device.deviceType, info.location, device)
-        : {};
+  for (const {
+    device,
+    part,
+    replacement,
+    tank = null,
+    placement = {},
+  } of resolved) {
+    const toStatus = tank ? tank.status : info.deviceStatus;
     const move = _buildPartsMove(
       type,
       part,
@@ -489,32 +624,55 @@ async function createWorkOrdersBatch(ctx, req) {
       voter,
       ts,
       placement,
+      tank,
     );
     if (move) partsMoves.push(move);
     // Move WOs auto-close, so relocate each part here or it never happens.
     // The part rack rejects a location change that omits workOrderId (ERR_PART_MOVE_REQUIRES_WO).
     if (type === WORK_ORDER_TYPES.MOVE && info.location != null) {
-      const partResults = await submitWorkOrderAction(ctx, req, 'updateThing', {
-        id: part.id,
-        info: {
-          location: info.location,
-          workOrderId: woId,
-          ...(info.deviceStatus ? { status: info.deviceStatus } : {}),
-          ...placement
-        }
-      }, part.rack, { elevateRackWrite: part.type })
-      assertActionApplied(partResults, 'ERR_PART_MOVE_PUSH_FAILED')
-      partsMoves.push(...await _moveAttachedParts(ctx, req, {
-        miner: part, deviceType: device.deviceType, toLocation: info.location, woId, voter, ts
-      }))
+      const partResults = await submitWorkOrderAction(
+        ctx,
+        req,
+        "updateThing",
+        {
+          id: part.id,
+          info: {
+            location: info.location,
+            workOrderId: woId,
+            ...(toStatus ? { status: toStatus } : {}),
+            ...placement,
+            ...tank?.info,
+          },
+        },
+        part.rack,
+        { elevateRackWrite: part.type },
+      );
+      assertActionApplied(partResults, "ERR_PART_MOVE_PUSH_FAILED");
+      partsMoves.push(
+        ...(await _moveAttachedParts(ctx, req, {
+          miner: part,
+          deviceType: device.deviceType,
+          toLocation: info.location,
+          woId,
+          voter,
+          ts,
+        })),
+      );
     }
     if (replacement) {
-      partsMoves.push(_buildReplacementMove(replacement, part, voter, ts))
-      const replacementResults = await submitWorkOrderAction(ctx, req, 'updateThing', {
-        id: replacement.thing.id,
-        info: _replacementInfo(replacement, woId)
-      }, replacement.thing.rack, { elevateRackWrite: replacement.thing.type })
-      assertActionApplied(replacementResults, 'ERR_WO_REPLACEMENT_PUSH_FAILED')
+      partsMoves.push(_buildReplacementMove(replacement, part, voter, ts));
+      const replacementResults = await submitWorkOrderAction(
+        ctx,
+        req,
+        "updateThing",
+        {
+          id: replacement.thing.id,
+          info: _replacementInfo(replacement, woId),
+        },
+        replacement.thing.rack,
+        { elevateRackWrite: replacement.thing.type },
+      );
+      assertActionApplied(replacementResults, "ERR_WO_REPLACEMENT_PUSH_FAILED");
     }
   }
 
@@ -528,59 +686,84 @@ async function createWorkOrdersBatch(ctx, req) {
       fromStatus: minerToRepair.info?.status ?? null,
       toStatus: info.deviceStatus,
       ts,
-      user: voter
-    })
-    const minerResults = await submitWorkOrderAction(ctx, req, 'updateThing', { id: minerToRepair.id, info: { status: info.deviceStatus, workOrderId: woId } }, minerToRepair.rack, { elevateRackWrite: minerToRepair.type })
-    assertActionApplied(minerResults, 'ERR_PART_MOVE_PUSH_FAILED')
+      user: voter,
+    });
+    const minerResults = await submitWorkOrderAction(
+      ctx,
+      req,
+      "updateThing",
+      {
+        id: minerToRepair.id,
+        info: { status: info.deviceStatus, workOrderId: woId },
+      },
+      minerToRepair.rack,
+      { elevateRackWrite: minerToRepair.type },
+    );
+    assertActionApplied(minerResults, "ERR_PART_MOVE_PUSH_FAILED");
   }
 
-  info.partsMoves = partsMoves
+  info.partsMoves = partsMoves;
 
-  await assertActionsExecuted(ctx, req, 'ERR_WO_DEVICE_UPDATE_FAILED')
+  await assertActionsExecuted(ctx, req, "ERR_WO_DEVICE_UPDATE_FAILED");
 
-  return submitWorkOrderAction(ctx, req, 'registerThing', { id: woId, info })
+  return submitWorkOrderAction(ctx, req, "registerThing", { id: woId, info });
 }
 
-function _formatMacAddress (mac) {
-  if (!mac) return null
-  const raw = String(mac).trim().toUpperCase()
-  const hex = raw.replace(/[:-]/g, '')
-  if (/^[0-9A-F]{12}$/.test(hex)) return hex.match(/.{2}/g).join(':')
-  return raw
+function _formatMacAddress(mac) {
+  if (!mac) return null;
+  const raw = String(mac).trim().toUpperCase();
+  const hex = raw.replace(/[:-]/g, "");
+  if (/^[0-9A-F]{12}$/.test(hex)) return hex.match(/.{2}/g).join(":");
+  return raw;
 }
 
-async function _appendWorkOrderNote (ctx, req, woId, text) {
-  const rackId = await getWorkOrderRackId(ctx)
-  await ctx.dataProxy.requestData('saveThingComment', {
-    rackId,
-    thingId: woId,
-    comment: text,
-    user: req._info.user.metadata.email,
-    kind: WORK_ORDER_NOTE_KIND
-  }, (res, arr) => { arr.push(res) })
+async function _appendWorkOrderNote(ctx, req, woId, text) {
+  const rackId = await getWorkOrderRackId(ctx);
+  await ctx.dataProxy.requestData(
+    "saveThingComment",
+    {
+      rackId,
+      thingId: woId,
+      comment: text,
+      user: req._info.user.metadata.email,
+      kind: WORK_ORDER_NOTE_KIND,
+    },
+    (res, arr) => {
+      arr.push(res);
+    },
+  );
 }
 
 // The attach flow stamps parentDeviceId with the WO's raw miner identifier,
 // which is not always the thing id — the code and serial written alongside it
 // identify the miner just as reliably.
-function _isPartAttachedToMiner (part, miner) {
-  const info = part.info || {}
-  if (info.parentDeviceId === miner.id) return true
-  if (miner.code && info.parentDeviceCode === miner.code) return true
-  return Boolean(miner.info?.serialNum && info.parentDeviceSN === miner.info.serialNum)
+function _isPartAttachedToMiner(part, miner) {
+  const info = part.info || {};
+  if (info.parentDeviceId === miner.id) return true;
+  if (miner.code && info.parentDeviceCode === miner.code) return true;
+  return Boolean(
+    miner.info?.serialNum && info.parentDeviceSN === miner.info.serialNum,
+  );
 }
 
-async function _pushMinerMacAddress (ctx, req, miner, macAddress, woId) {
-  const results = await submitWorkOrderAction(ctx, req, 'updateThing', {
-    id: miner.id,
-    info: { macAddress, workOrderId: woId }
-  }, miner.rack, { elevateRackWrite: miner.type })
-  assertActionApplied(results, 'ERR_WO_MINER_MAC_SYNC_FAILED')
-  const ids = results.map(r => r?.id).filter(Boolean)
-  await assertActionsExecuted(ctx, req, 'ERR_WO_MINER_MAC_SYNC_FAILED', ids)
+async function _pushMinerMacAddress(ctx, req, miner, macAddress, woId) {
+  const results = await submitWorkOrderAction(
+    ctx,
+    req,
+    "updateThing",
+    {
+      id: miner.id,
+      info: { macAddress, workOrderId: woId },
+    },
+    miner.rack,
+    { elevateRackWrite: miner.type },
+  );
+  assertActionApplied(results, "ERR_WO_MINER_MAC_SYNC_FAILED");
+  const ids = results.map((r) => r?.id).filter(Boolean);
+  await assertActionsExecuted(ctx, req, "ERR_WO_MINER_MAC_SYNC_FAILED", ids);
 }
 
-const STRICT_MAC_RX = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/
+const STRICT_MAC_RX = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 
 // A MAC exists on exactly one physical board, so once the board is verified
 // attached to this WO's miner, any other miner on the same rack still
@@ -588,86 +771,120 @@ const STRICT_MAC_RX = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/
 // records so the rack's uniqueness check lets the reassignment through. Only
 // same-rack holders matter: the rack validates uniqueness against its own
 // things alone, so a match elsewhere never caused the refusal.
-async function _reclaimMinerMacAddress (ctx, req, wo, miner, macAddress) {
-  if (!STRICT_MAC_RX.test(macAddress)) return false
+async function _reclaimMinerMacAddress(ctx, req, wo, miner, macAddress) {
+  if (!STRICT_MAC_RX.test(macAddress)) return false;
 
-  const pattern = `^${macAddress.split(':').map(escapeRegex).join('[:-]')}$`
-  const results = await ctx.dataProxy.requestData('listThings', {
+  const pattern = `^${macAddress.split(":").map(escapeRegex).join("[:-]")}$`;
+  const results = await ctx.dataProxy.requestData("listThings", {
     query: {
-      tags: 't-miner',
-      'info.macAddress': { $regex: pattern, $options: 'i' }
-    }
-  })
-  const holders = flattenRpcResults(results).filter(t =>
-    t?.rack === miner.rack && t.id !== miner.id &&
-    _formatMacAddress(t.info?.macAddress) === macAddress)
-  if (!holders.length) return false
+      tags: "t-miner",
+      "info.macAddress": { $regex: pattern, $options: "i" },
+    },
+  });
+  const holders = flattenRpcResults(results).filter(
+    (t) =>
+      t?.rack === miner.rack &&
+      t.id !== miner.id &&
+      _formatMacAddress(t.info?.macAddress) === macAddress,
+  );
+  if (!holders.length) return false;
 
-  const clearIds = []
+  const clearIds = [];
   for (const holder of holders) {
-    const cleared = await submitWorkOrderAction(ctx, req, 'updateThing', {
-      id: holder.id,
-      info: { macAddress: null, workOrderId: wo.id }
-    }, holder.rack, { elevateRackWrite: holder.type })
-    assertActionApplied(cleared, 'ERR_WO_MINER_MAC_SYNC_FAILED')
-    clearIds.push(...cleared.map(r => r?.id).filter(Boolean))
+    const cleared = await submitWorkOrderAction(
+      ctx,
+      req,
+      "updateThing",
+      {
+        id: holder.id,
+        info: { macAddress: null, workOrderId: wo.id },
+      },
+      holder.rack,
+      { elevateRackWrite: holder.type },
+    );
+    assertActionApplied(cleared, "ERR_WO_MINER_MAC_SYNC_FAILED");
+    clearIds.push(...cleared.map((r) => r?.id).filter(Boolean));
   }
-  await assertActionsExecuted(ctx, req, 'ERR_WO_MINER_MAC_SYNC_FAILED', clearIds)
+  await assertActionsExecuted(
+    ctx,
+    req,
+    "ERR_WO_MINER_MAC_SYNC_FAILED",
+    clearIds,
+  );
 
-  await _pushMinerMacAddress(ctx, req, miner, macAddress, wo.id)
-  await _appendWorkOrderNote(ctx, req, wo.id,
-    `MAC ${macAddress} moved to ${miner.code || miner.id}; cleared the stale record on ${holders.map(h => h.code || h.id).join(', ')}`)
-  return true
+  await _pushMinerMacAddress(ctx, req, miner, macAddress, wo.id);
+  await _appendWorkOrderNote(
+    ctx,
+    req,
+    wo.id,
+    `MAC ${macAddress} moved to ${miner.code || miner.id}; cleared the stale record on ${holders.map((h) => h.code || h.id).join(", ")}`,
+  );
+  return true;
 }
 
 // A miner's MAC address belongs to its control board, so a WO that records a
 // controller replacement must carry the new board's MAC onto the miner record —
 // otherwise Inventory keeps reporting the removed board's MAC.
-async function _syncMinerMacAddress (ctx, req, woId, partsMoves) {
-  if (!Array.isArray(partsMoves)) return
+async function _syncMinerMacAddress(ctx, req, woId, partsMoves) {
+  if (!Array.isArray(partsMoves)) return;
   const replacement = partsMoves
-    .filter(m => m?.role === 'replacement' && m.deviceType === 'controller' && m.partId)
-    .pop()
-  if (!replacement) return
+    .filter(
+      (m) =>
+        m?.role === "replacement" && m.deviceType === "controller" && m.partId,
+    )
+    .pop();
+  if (!replacement) return;
 
-  const wo = await _loadWorkOrderByIdOrCode(ctx, woId)
-  if (!wo?.info?.minerIdentifier) return
+  const wo = await _loadWorkOrderByIdOrCode(ctx, woId);
+  if (!wo?.info?.minerIdentifier) return;
 
-  const miner = await _resolvePartByIdentifier(ctx, wo.info.minerIdentifier)
-  if (!miner || !_isMiner(miner)) return
+  const miner = await _resolvePartByIdentifier(ctx, wo.info.minerIdentifier);
+  if (!miner || !_isMiner(miner)) return;
 
-  const part = await _resolvePartByIdentifier(ctx, replacement.partId)
-  if (!part || !_isPartAttachedToMiner(part, miner)) return
+  const part = await _resolvePartByIdentifier(ctx, replacement.partId);
+  if (!part || !_isPartAttachedToMiner(part, miner)) return;
 
-  const macAddress = _formatMacAddress(part.info?.macAddress)
-  if (!macAddress || macAddress === _formatMacAddress(miner.info?.macAddress)) return
+  const macAddress = _formatMacAddress(part.info?.macAddress);
+  if (!macAddress || macAddress === _formatMacAddress(miner.info?.macAddress))
+    return;
 
   // The rack can legitimately refuse the write and that must not block the WO
   // from saving. A duplicate-MAC refusal means the board's previous miner
   // still records this MAC — reclaim it; anything else becomes a note.
   try {
-    await _pushMinerMacAddress(ctx, req, miner, macAddress, wo.id)
+    await _pushMinerMacAddress(ctx, req, miner, macAddress, wo.id);
   } catch (err) {
-    let failure = err
-    if (err.message.includes('ERR_THING_MACADDRESS_EXISTS')) {
+    let failure = err;
+    if (err.message.includes("ERR_THING_MACADDRESS_EXISTS")) {
       try {
-        if (await _reclaimMinerMacAddress(ctx, req, wo, miner, macAddress)) return
+        if (await _reclaimMinerMacAddress(ctx, req, wo, miner, macAddress))
+          return;
       } catch (retryErr) {
-        failure = retryErr
+        failure = retryErr;
       }
     }
-    await _appendWorkOrderNote(ctx, req, wo.id,
-      `Miner ${miner.code || miner.id} MAC address was not updated to ${macAddress}: ${failure.message}`)
+    await _appendWorkOrderNote(
+      ctx,
+      req,
+      wo.id,
+      `Miner ${miner.code || miner.id} MAC address was not updated to ${macAddress}: ${failure.message}`,
+    );
   }
 }
 
-async function updateWorkOrder (ctx, req) {
-  const { info: extraInfo, ...body } = req.body
-  const info = { ...body, ...extraInfo }
-  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
-  const failed = (results || []).some(r => r?.errors?.length)
-  if (!failed) await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)
-  return results
+async function updateWorkOrder(ctx, req) {
+  const { info: extraInfo, ...body } = req.body;
+  const info = { ...body, ...extraInfo };
+  const changed = await changeWorkOrderPart(ctx, req, info);
+  if (changed) return changed;
+  const results = await submitWorkOrderAction(ctx, req, "updateThing", {
+    id: req.params.id,
+    info,
+  });
+  const failed = (results || []).some((r) => r?.errors?.length);
+  if (!failed)
+    await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves);
+  return results;
 }
 
 async function closeWorkOrder(ctx, req) {
@@ -830,49 +1047,53 @@ async function appendWorkLogEntry(ctx, req) {
   );
 }
 
-async function appendWorkOrderNote (ctx, req) {
-  const rackId = await getWorkOrderRackId(ctx)
+async function appendWorkOrderNote(ctx, req) {
+  const rackId = await getWorkOrderRackId(ctx);
 
-  const wo = await ctx.dataProxy.requestData('listThings', {
-    query: { id: req.params.id, type: WORK_ORDER_THING_TYPE }
-  })
+  const wo = await ctx.dataProxy.requestData("listThings", {
+    query: { id: req.params.id, type: WORK_ORDER_THING_TYPE },
+  });
   if (!flattenRpcResults(wo).length) {
-    const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
-    err.statusCode = 404
-    throw err
+    const err = new Error("ERR_WORK_ORDER_NOT_FOUND");
+    err.statusCode = 404;
+    throw err;
   }
 
-  return ctx.dataProxy.requestData('saveThingComment', {
-    rackId,
-    thingId: req.params.id,
-    comment: req.body.text,
-    user: req._info.user.metadata.email,
-    kind: WORK_ORDER_NOTE_KIND
-  }, (res, arr) => {
-    if (res?.error) arr.push({ error: res.error })
-    else arr.push(res)
-  })
+  return ctx.dataProxy.requestData(
+    "saveThingComment",
+    {
+      rackId,
+      thingId: req.params.id,
+      comment: req.body.text,
+      user: req._info.user.metadata.email,
+      kind: WORK_ORDER_NOTE_KIND,
+    },
+    (res, arr) => {
+      if (res?.error) arr.push({ error: res.error });
+      else arr.push(res);
+    },
+  );
 }
 
-async function listWorkOrderNotes (ctx, req) {
-  const results = await ctx.dataProxy.requestData('listThings', {
+async function listWorkOrderNotes(ctx, req) {
+  const results = await ctx.dataProxy.requestData("listThings", {
     query: { id: req.params.id, type: WORK_ORDER_THING_TYPE },
-    commentsKind: WORK_ORDER_NOTE_KIND
-  })
-  const found = flattenRpcResults(results)[0]
+    commentsKind: WORK_ORDER_NOTE_KIND,
+  });
+  const found = flattenRpcResults(results)[0];
   if (!found) {
-    const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
-    err.statusCode = 404
-    throw err
+    const err = new Error("ERR_WORK_ORDER_NOT_FOUND");
+    err.statusCode = 404;
+    throw err;
   }
 
   return (found.comments || [])
     .filter((c) => c?.kind === WORK_ORDER_NOTE_KIND)
     .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))
-    .map(({ id, ts, comment, user }) => ({ id, ts, text: comment, user }))
+    .map(({ id, ts, comment, user }) => ({ id, ts, text: comment, user }));
 }
 
-async function _loadWorkOrderByIdOrCode (ctx, idOrCode) {
+async function _loadWorkOrderByIdOrCode(ctx, idOrCode) {
   const params = {
     query: {
       type: WORK_ORDER_THING_TYPE,
@@ -921,17 +1142,29 @@ async function _loadWorkOrdersByIdsOrCodes(ctx, idsParam) {
   return flattenRpcResults(results);
 }
 
-async function exportWorkOrdersRma (ctx, req, rep) {
-  const wos = (await _loadWorkOrdersByIdsOrCodes(ctx, req.query.ids))
-    .filter(wo => wo?.info?.type === WORK_ORDER_TYPES.MICROBT_MINER)
-  const partIds = [...new Set(wos.flatMap(wo => (wo.info.partsMoves || []).map(m => m.partId)).filter(Boolean))]
+async function exportWorkOrdersRma(ctx, req, rep) {
+  const wos = (await _loadWorkOrdersByIdsOrCodes(ctx, req.query.ids)).filter(
+    (wo) => wo?.info?.type === WORK_ORDER_TYPES.MICROBT_MINER,
+  );
+  const partIds = [
+    ...new Set(
+      wos
+        .flatMap((wo) => (wo.info.partsMoves || []).map((m) => m.partId))
+        .filter(Boolean),
+    ),
+  ];
   const parts = partIds.length
-    ? flattenRpcResults(await ctx.dataProxy.requestData('listThings', { query: { id: { $in: partIds } }, limit: partIds.length }))
-    : []
+    ? flattenRpcResults(
+        await ctx.dataProxy.requestData("listThings", {
+          query: { id: { $in: partIds } },
+          limit: partIds.length,
+        }),
+      )
+    : [];
 
-  rep.header('content-type', 'text/csv; charset=utf-8')
-  rep.header('content-disposition', 'attachment; filename="rma.csv"')
-  return rep.send(renderRmaCsv(wos, parts))
+  rep.header("content-type", "text/csv; charset=utf-8");
+  rep.header("content-disposition", 'attachment; filename="rma.csv"');
+  return rep.send(renderRmaCsv(wos, parts));
 }
 
 // Bulk sibling of exportWorkOrder: N ids, one combined CSV, so a large list-page

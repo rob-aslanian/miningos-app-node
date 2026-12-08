@@ -6,6 +6,7 @@ const {
   monthlyHashesCache,
   dailyHashesCache,
   calculateHashrateSummary,
+  calculateGroupedHashrateSummary,
   getConsumption,
   rollupLocalConsumption,
   calculateConsumptionSummary,
@@ -482,6 +483,127 @@ test('getHashrate - interval selects the bucket range', async (t) => {
   t.is(captured[1].groupRange, '1H', '1d should be rolled up from hourly buckets')
   t.is(captured[1].key, 'stat-30m', '1d should sample the stat-30m log')
   t.is(captured[2].groupRange, '1H', '1w should be rolled up from hourly buckets')
+  t.pass()
+})
+
+test('getHashrate - a sub-hour interval reads its own log instead of bucketing a coarser one', async (t) => {
+  const captured = []
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        captured.push(payload)
+        return []
+      }
+    }
+  })
+
+  const start = 1700000000000
+  const end = start + 24 * 60 * 60 * 1000
+  await getHashrate(mockCtx, { query: { start, end, interval: '5m' } })
+  await getHashrate(mockCtx, { query: { start, end, interval: '30m' } })
+  await getHashrate(mockCtx, { query: { start, end, interval: '3h' } })
+
+  t.is(captured[0].key, 'stat-5m', '5m should read the stat-5m log')
+  t.absent(captured[0].groupRange, '5m should not ask the store to re-bucket')
+  t.absent(captured[0].shouldCalculateAvg, 'there is nothing to average within one sample')
+  t.is(captured[0].limit, 289, 'a day of 5-minute samples, plus the bucket on the seam')
+
+  t.is(captured[1].key, 'stat-30m', '30m should read the stat-30m log')
+  t.absent(captured[1].groupRange, '30m should not ask the store to re-bucket')
+  t.is(captured[1].limit, 49, 'a day of 30-minute samples, plus the bucket on the seam')
+
+  t.is(captured[2].key, 'stat-3h', '3h should read the stat-3h log')
+  t.absent(captured[2].groupRange, '3h should not ask the store to re-bucket')
+  t.is(captured[2].limit, 9, 'a day of 3-hour samples, plus the bucket on the seam')
+  t.pass()
+})
+
+test('getHashrate - a sub-hour interval emits one entry per sample', async (t) => {
+  const start = 1700000000000
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: {
+      jRequest: async () => [
+        { ts: start, hashrate_mhs_5m_sum_aggr: 100000 },
+        { ts: start + 300000, hashrate_mhs_5m_sum_aggr: 110000 },
+        { ts: start + 600000, hashrate_mhs_5m_sum_aggr: 120000 }
+      ]
+    }
+  })
+
+  const result = await getHashrate(mockCtx, {
+    query: { start, end: start + 3600000, interval: '5m' }
+  })
+
+  t.is(result.log.length, 3, 'should emit every sample, not an hourly mean of them')
+  t.is(result.log[1].ts - result.log[0].ts, 300000, 'samples should stay 5 minutes apart')
+  t.is(result.log[2].hashrateMhs, 120000, 'should read each sample value as-is')
+  t.is(result.summary.avgHashrateMhs, 110000, 'summary should average the samples')
+  t.pass()
+})
+
+test('getHashrate - a raw interval refuses a window too wide to read sample by sample', async (t) => {
+  let called = false
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: {
+      jRequest: async () => {
+        called = true
+        return []
+      }
+    }
+  })
+
+  const end = 1700000000000
+  const day = 24 * 60 * 60 * 1000
+
+  // 32 days of 5-minute samples is 9216 rows, past the 9000 the tail-log route allows a
+  // raw read. Same rule, same error, rather than a second cap of this endpoint's own.
+  await t.exception(
+    getHashrate(mockCtx, { query: { start: end - 32 * day, end, interval: '5m' } }),
+    /ERR_RANGE_TOO_LARGE/,
+    'a month of 5-minute samples must not be read row by row'
+  )
+  t.absent(called, 'should refuse before asking the store for anything')
+
+  // The widest the dashboard itself asks for stays well inside the cap.
+  await getHashrate(mockCtx, { query: { start: end - 30 * day, end, interval: '3h' } })
+  t.ok(called, '3h across 30 days is 241 rows and should go through')
+  t.pass()
+})
+
+test('getHashrate - a grouped request honours a raw interval instead of coarsening it', async (t) => {
+  const captured = []
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: {
+      jRequest: async (key, method, payload) => {
+        captured.push(payload)
+        return []
+      }
+    }
+  })
+
+  const end = 1700000000000
+  const day = 24 * 60 * 60 * 1000
+
+  await getHashrate(mockCtx, {
+    query: { start: end - day, end, interval: '5m', groupBy: 'container' }
+  })
+
+  t.is(captured[0].key, 'stat-5m', 'grouped rows should read the log the interval names')
+  t.absent(captured[0].groupRange, 'and should not re-bucket it')
+  t.is(captured[0].limit, 289, 'the limit is what keeps an ungrouped grouped read paged')
+
+  // The cap applies here too: without it a null groupRange reaches the store unbounded.
+  await t.exception(
+    getHashrate(mockCtx, {
+      query: { start: end - 32 * day, end, interval: '5m', groupBy: 'container' }
+    }),
+    /ERR_RANGE_TOO_LARGE/,
+    'a grouped raw read is bounded by the same rule'
+  )
   t.pass()
 })
 
@@ -2683,6 +2805,43 @@ test('getInventorySummary - empty results yield zeroed shape', async (t) => {
   t.alike(result.miners, { byStatus: {}, byLocation: {} }, 'miners default to empty maps')
   t.is(result.spareParts.hashboard.total, 0, 'spare-part totals default to zero')
   t.pass()
+})
+
+test('getInventorySummary - reports seated parts per tank for each part type', async (t) => {
+  let payload = null
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'a' }, { rpcPublicKey: 'b' }] },
+    net_r0: {
+      jRequest: async (key, method, p) => {
+        payload = p
+        return key === 'a'
+          ? [[], [{ spare_parts_cnt_aggr: 4, seated_parts_tank_group_cnt_aggr: { 1: 148, 2: 150 } }], [{ seated_parts_tank_group_cnt_aggr: { 1: 10 } }], [{ spare_parts_cnt_aggr: 9 }]]
+          : [[], [{ seated_parts_tank_group_cnt_aggr: { 2: 1 } }], [], []]
+      }
+    }
+  })
+
+  const result = await getInventorySummary(mockCtx, { query: {} })
+
+  t.is(payload.aggrFields.seated_parts_tank_group_cnt_aggr, 1, 'should request the seated count')
+  t.alike(result.seatedParts.controller, { total: 299, byTank: { 1: 148, 2: 151 } }, 'sums tanks across orks')
+  t.alike(result.seatedParts.hashboard, { total: 10, byTank: { 1: 10 } })
+  t.alike(result.seatedParts.psu, { total: 0, byTank: {} }, 'a type with nothing seated is zeroed')
+  t.is(result.spareParts.controller.total, 4, 'spare totals are untouched by the seated count')
+  t.is(result.spareParts.psu.total, 9)
+})
+
+test('getInventorySummary - seated parts default to zero when the workers report none', async (t) => {
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'a' }] },
+    net_r0: { jRequest: async () => [[], [{ spare_parts_cnt_aggr: 3, seated_parts_tank_group_cnt_aggr: null }], [], []] }
+  })
+  const result = await getInventorySummary(mockCtx, { query: {} })
+  t.alike(result.seatedParts, {
+    controller: { total: 0, byTank: {} },
+    hashboard: { total: 0, byTank: {} },
+    psu: { total: 0, byTank: {} }
+  })
 })
 
 // ==================== Power Mode Tests ====================
@@ -5981,11 +6140,12 @@ const PHASE_DCS_FEATURE = {
 }
 
 // Serves the DCS meter rollup and the manual consumption log for the phase tests.
-function phaseConsumptionCtx ({ meter = [], manual = [], hashrate = [], historicalLogs, onCall } = {}) {
+function phaseConsumptionCtx ({ meter = [], manual = [], auto = [], hashrate = [], historicalLogs, onCall } = {}) {
   return phaseCtx(async (key, method, payload) => {
     if (onCall) onCall(method, payload)
     if (method === 'getHistoricalLogs') return historicalLogs ? historicalLogs(payload) : manual
     if (method === 'tailLog') return payload.type === 'miner' ? hashrate : meter
+    if (method === 'getWrkExtData' && payload.type === 'consumption') return auto
     if (method === 'getWrkExtData') return [{ hashrateHistory: phaseHistorySamples() }]
     return []
   }, PHASE_DCS_FEATURE)
@@ -6108,8 +6268,8 @@ test('getConsumption - manual phase reads the logged hours and rolls them up', a
   const hourly = await getConsumption(ctx, { query: { ...query, interval: '1h' } })
   t.alike(hourly.log.map(e => e.consumptionMWh), [1.2, 0.8])
   t.alike(hourly.log.map(e => e.powerW), [1200000, 800000], 'an hour of MWh is its average power')
-  t.ok(calls.every(c => c.method === 'getHistoricalLogs'), 'no meter is read for a manual phase')
-  t.is(calls[0].payload.logType, 'consumption')
+  t.ok(calls.every(c => c.method !== 'tailLog'), 'no meter is read for a manual phase')
+  t.is(calls.find(c => c.method === 'getHistoricalLogs').payload.logType, 'consumption')
 
   const daily = await getConsumption(ctx, { query: { ...query, interval: '1d' } })
   t.is(daily.log.length, 1)
@@ -6117,6 +6277,41 @@ test('getConsumption - manual phase reads the logged hours and rolls them up', a
   t.is(daily.log[0].powerW, 1000000)
   t.is(daily.summary.totalConsumptionMWh, 2)
   t.is(daily.summary.missingHours, 0)
+})
+
+test('getConsumption - manual phase takes automatic hours where nothing was entered', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1.2, updatedAt: 5 }],
+    auto: [
+      { ts: PHASE_START, totalConsumptionMWh: 0.6, updatedAt: 9 },
+      { ts: PHASE_START + PHASE_HOUR_MS, totalConsumptionMWh: 0.7, updatedAt: 9 }
+    ]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1_5' }
+  })
+
+  t.alike(res.log.map(e => e.consumptionMWh), [1.2, 0.7], 'the entered hour wins, the other is automatic')
+  t.is(res.summary.missingHours, 0)
+})
+
+test('getConsumption - remainder phase subtracts automatic hours like entered ones', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    meter: [
+      { ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } },
+      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { 'site-pm': 4000000 } }
+    ],
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1.5 }],
+    auto: [{ ts: PHASE_START + PHASE_HOUR_MS, totalConsumptionMWh: 0.5 }]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1' }
+  })
+
+  t.alike(res.log.map(e => e.consumptionMWh), [3.5, 3.5])
+  t.is(res.summary.manualMissingHours, 0)
 })
 
 test('getConsumption - remainder phase is its meter minus the manual hours', async (t) => {
@@ -7018,4 +7213,143 @@ test('getDowntime - phase=total and no phase serve the site series', async (t) =
     t.is(res.log[0].downtimeRate, 0.4)
     t.is(res.log[0].operationalIssuesRate, 0.4, 'the site keeps its split')
   }
+})
+
+test('calculateGroupedHashrateSummary - keeps a real 0 and reports a group with no readings as null', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { 'group-1': 0, 'group-2': null } },
+    { ts: 2, hashrateMhs: { 'group-1': 0, 'group-2': undefined } }
+  ])
+
+  t.is(summary.groupedBy['group-1'].avgHashrateMhs, 0, 'a unit that was down averages a real 0')
+  t.is(summary.groupedBy['group-2'].avgHashrateMhs, null, 'a unit with no readings is null, not 0')
+})
+
+test('calculateGroupedHashrateSummary - a missing sample does not drag the group average down', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { 'group-1': 100 } },
+    { ts: 2, hashrateMhs: { 'group-1': null } },
+    { ts: 3, hashrateMhs: { 'group-1': 200 } }
+  ])
+
+  t.is(summary.groupedBy['group-1'].avgHashrateMhs, 150)
+  t.is(summary.avgHashrateMhs, 150, 'the site average follows the group, not the gap')
+})
+
+test('calculateGroupedHashrateSummary - the site average is the sum of the group averages', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: 100, B: 100 } },
+    { ts: 2, hashrateMhs: { A: null, B: 100 } },
+    { ts: 3, hashrateMhs: { A: 100, B: 100 } }
+  ])
+
+  t.is(summary.groupedBy.A.avgHashrateMhs, 100)
+  t.is(summary.groupedBy.B.avgHashrateMhs, 100)
+  t.is(summary.avgHashrateMhs, 200, 'both sides of the response agree')
+})
+
+test('calculateGroupedHashrateSummary - the site average is null when no group has a reading', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: null } },
+    { ts: 2, hashrateMhs: null }
+  ])
+
+  t.is(summary.groupedBy.A.avgHashrateMhs, null)
+  t.is(summary.avgHashrateMhs, null)
+})
+
+test('calculateGroupedHashrateSummary - skips non-numeric samples', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { 'group-1': 'n/a' } },
+    { ts: 2, hashrateMhs: { 'group-1': '' } },
+    { ts: 3, hashrateMhs: { 'group-1': '50' } }
+  ])
+
+  t.is(summary.groupedBy['group-1'].avgHashrateMhs, 50, 'a numeric string still counts')
+})
+
+test('getHashrate 1d groupBy - a gap in the hourly rows stays a gap through the day rollup', async (t) => {
+  const DAY = Date.UTC(2026, 9, 1)
+  const HOUR = 60 * 60 * 1000
+  const hourRows = [
+    { A: 100, B: null },
+    { A: null, B: null },
+    { A: 200, B: null }
+  ].map((groups, i) => ({ ts: DAY + i * HOUR, hashrate_mhs_5m_type_group_sum_aggr: groups }))
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: { jRequest: async () => hourRows }
+  })
+
+  const res = await getHashrate(mockCtx, {
+    query: { start: DAY, end: DAY + 24 * HOUR - 1, interval: '1d', groupBy: 'miner' }
+  })
+
+  t.is(res.log.length, 1, 'one day row')
+  t.is(res.log[0].hashrateMhs.A, 150, 'the day averages only the hours A reported in')
+  t.is(res.log[0].hashrateMhs.B, null, 'a unit with no readings that day is null, not 0')
+  t.is(res.summary.groupedBy.A.avgHashrateMhs, 150)
+  t.is(res.summary.groupedBy.B.avgHashrateMhs, null)
+  t.is(res.summary.avgHashrateMhs, 150, 'the site average agrees with the groups')
+})
+
+test('calculateGroupedHashrateSummary - a group present for only part of the range counts only for that part', (t) => {
+  // Miners moved from A to B halfway: the site never ran above 100.
+  const moved = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: 100 } },
+    { ts: 2, hashrateMhs: { A: 100 } },
+    { ts: 3, hashrateMhs: { B: 100 } },
+    { ts: 4, hashrateMhs: { B: 100 } }
+  ])
+  t.is(moved.groupedBy.A.avgHashrateMhs, 100)
+  t.is(moved.groupedBy.B.avgHashrateMhs, 100)
+  t.is(moved.avgHashrateMhs, 100, 'not 200')
+
+  // Container C (100) added for the last quarter next to A (100).
+  const added = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: 100 } },
+    { ts: 2, hashrateMhs: { A: 100 } },
+    { ts: 3, hashrateMhs: { A: 100 } },
+    { ts: 4, hashrateMhs: { A: 100, C: 100 } }
+  ])
+  t.is(added.avgHashrateMhs, 125, 'not 200')
+})
+
+test('calculateGroupedHashrateSummary - an entry with no group map is left out of the site average', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: 100 } },
+    { ts: 2, hashrateMhs: null },
+    { ts: 3, hashrateMhs: { A: 200 } }
+  ])
+  t.is(summary.avgHashrateMhs, 150)
+})
+
+test('calculateGroupedHashrateSummary - an entry with an empty group map is left out of the site average', (t) => {
+  const summary = calculateGroupedHashrateSummary([
+    { ts: 1, hashrateMhs: { A: 100 } },
+    { ts: 2, hashrateMhs: {} },
+    { ts: 3, hashrateMhs: { A: 100 } }
+  ])
+  t.is(summary.avgHashrateMhs, 100)
+})
+
+test('getHashrate 1d groupBy - a day whose hours have only empty maps reads {}, as the 1h rows do', async (t) => {
+  const DAY = Date.UTC(2026, 9, 1)
+  const HOUR = 60 * 60 * 1000
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'key1' }] },
+    net_r0: {
+      jRequest: async () => [
+        { ts: DAY, hashrate_mhs_5m_type_group_sum_aggr: {} },
+        { ts: DAY + HOUR, hashrate_mhs_5m_type_group_sum_aggr: {} }
+      ]
+    }
+  })
+
+  const res = await getHashrate(mockCtx, {
+    query: { start: DAY, end: DAY + 24 * HOUR - 1, interval: '1d', groupBy: 'miner' }
+  })
+
+  t.alike(res.log[0].hashrateMhs, {})
+  t.is(res.summary.avgHashrateMhs, null)
 })
