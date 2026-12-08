@@ -1093,6 +1093,15 @@ const MINER_DEFAULT_FIELDS = {
 const MINER_MAX_LIMIT = 200
 const MINER_DEFAULT_LIMIT = 50
 
+// A site runs far fewer pools than miners, so the default page is generous
+// enough that a client which sends no paging params sees the whole list.
+const POOL_MAX_LIMIT = 200
+const POOL_DEFAULT_LIMIT = 100
+
+// The fields a pools `search` matches: what the operator actually reads in the
+// pool column. `name` falls back to the pool type, `account` is the username.
+const POOL_SEARCH_FIELDS = ['name', 'account', 'pool']
+
 // Raw-doc projection for the container-scoped miners list. Matches the
 // fields the container view reads so the response stays lean.
 const CONTAINER_MINER_FIELDS = {
@@ -1606,6 +1615,9 @@ module.exports = {
   MINER_DEFAULT_FIELDS,
   MINER_MAX_LIMIT,
   MINER_DEFAULT_LIMIT,
+  POOL_MAX_LIMIT,
+  POOL_DEFAULT_LIMIT,
+  POOL_SEARCH_FIELDS,
   CONTAINER_MINER_FIELDS,
   COOLING_SYSTEM_PROJECTIONS,
   ENERGY_SYSTEM_PROJECTIONS,

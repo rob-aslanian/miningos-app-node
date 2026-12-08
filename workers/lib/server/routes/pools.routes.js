@@ -28,8 +28,11 @@ module.exports = (ctx) => {
         (req) => [
           'pools',
           req.query.query,
+          req.query.search,
           req.query.sort,
-          req.query.fields
+          req.query.fields,
+          req.query.offset,
+          req.query.limit
         ],
         ENDPOINTS.POOLS,
         getPools,
