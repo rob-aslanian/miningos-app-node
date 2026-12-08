@@ -25,43 +25,92 @@ const userMeta = (email = 'op@test') => ({
   _info: { authToken: 'tok', user: { metadata: { email } } }
 })
 
-function mockFile (mimetype, content, filename = 'file.bin') {
-  return {
-    filename,
-    mimetype,
-    toBuffer: async () => Buffer.from(content)
+const MiB = 1024 * 1024
+const ZIP = Buffer.from([0x50, 0x4b, 0x03, 0x04])
+const RAR5 = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00])
+const MZ = Buffer.from([0x4d, 0x5a, 0x90, 0x00])
+
+// A multipart file part as @fastify/multipart hands it over: the content
+// arrives as a stream of pieces. pulled counts the bytes read so far.
+function mockFile (mimetype, content, filename = 'file.bin', { pieceBytes = 64 * 1024, truncated = false } = {}) {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content)
+  const part = { filename, mimetype, pulled: 0 }
+  part.file = {
+    truncated: false,
+    async * [Symbol.asyncIterator] () {
+      for (let i = 0; i < buf.length; i += pieceBytes) {
+        const piece = buf.subarray(i, i + pieceBytes)
+        part.pulled += piece.length
+        yield piece
+      }
+      if (truncated) this.truncated = true
+    }
   }
+  return part
 }
 
-function buildCtx ({ wo = OPEN_WO, storeResult, conf = {} } = {}) {
+function archive (head, bytes) {
+  const buf = Buffer.alloc(bytes)
+  for (let i = 0; i < bytes; i++) buf[i] = (i * 31 + 7) & 0xff
+  head.copy(buf)
+  return buf
+}
+
+// A WO rack with chunk mode and ranged reads. storeFails maps a call number
+// (1-based) to the error the rack throws on that call.
+function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], storeFails = {}, blob, onStore = () => {} } = {}) {
   const pushed = []
   const fileCalls = []
-  const handler = async (_key, method, params) => {
-    if (method === 'listThings') return wo ? [wo] : []
+  const uploads = new Map()
+  let storeCalls = 0
+  const handler = async (key, method, params) => {
+    if (method === 'listThings') return key === 'k' && wo ? [wo] : []
+    if (key !== 'k') return null
     if (method === 'storeFile' || method === 'loadFile' || method === 'removeFile') {
       fileCalls.push({ method, params })
     }
     if (method === 'storeFile') {
-      return storeResult ?? {
-        id: 'file-1',
-        name: params.name,
-        mime: params.mime,
-        size: Buffer.from(params.contentBase64, 'base64').length,
-        blobRef: { byteOffset: 0, blockOffset: 0, blockLength: 1, byteLength: 4 },
-        ts: 100,
-        user: params.user
+      onStore(params)
+      storeCalls++
+      if (storeFails[storeCalls]) throw new Error(storeFails[storeCalls])
+      const chunk = Buffer.from(params.contentBase64, 'base64')
+      let up
+      if (params.chunkIndex === 0) {
+        up = { id: `up-${uploads.size + 1}`, parts: [] }
+        uploads.set(up.id, up)
+      } else {
+        up = uploads.get(params.uploadId)
+        if (!up) throw new Error('[HRPC_ERR]=[HRPC_ERR]=ERR_FILE_UPLOAD_NOT_FOUND')
       }
+      up.parts.push(chunk)
+      const size = up.parts.reduce((n, b) => n + b.length, 0)
+      if (!params.lastChunk) return { uploadId: up.id, chunkIndex: params.chunkIndex, size }
+      up.content = Buffer.concat(up.parts)
+      return { id: 'file-1', name: params.name, mime: params.mime, size, blobRef: { blockMap: true }, ts: 100, user: params.user }
     }
-    if (method === 'loadFile') return { contentBase64: Buffer.from('hello').toString('base64') }
+    if (method === 'loadFile') {
+      const content = blob ?? Buffer.from('hello')
+      if (params.offset === undefined) return { contentBase64: content.toString('base64') }
+      const buf = content.subarray(params.offset, params.offset + params.length)
+      return { contentBase64: buf.toString('base64'), offset: params.offset, length: buf.length, size: content.length }
+    }
     if (method === 'removeFile') return { cleared: true }
     if (method === 'pushAction') { pushed.push(params); return { id: 'act-1', errors: [] } }
     return null
   }
-  const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'k' }], handler)
+  const ctx = createMockCtxWithOrks(orks, handler)
   ctx.authLib = mockAuthLib
-  ctx.conf = { ...ctx.conf, ...conf }
+  ctx.conf = { ...ctx.conf, workOrderFileChunkRetryDelayMs: 0, ...conf }
   ctx._workOrderRackId = RACK
-  return { ctx, pushed, fileCalls }
+  const stored = () => [...uploads.values()].find(u => u.content)?.content
+  return { ctx, pushed, fileCalls, stored }
+}
+
+async function readAll (body) {
+  if (Buffer.isBuffer(body)) return body
+  const parts = []
+  for await (const b of body) parts.push(b)
+  return Buffer.concat(parts)
 }
 
 test('handlers: uploadWorkOrderFile 404s when WO is missing', async (t) => {
@@ -143,6 +192,10 @@ test('handlers: uploadWorkOrderFile happy path stores blob and appends file meta
   t.is(pushed[0].params[0].info.files[0].id, 'file-1')
   t.is(fileCalls[0].method, 'storeFile', 'uses the generic storeFile RPC')
   t.is(fileCalls[0].params.type, 'work_order', 'tags the call with the work_order file type')
+  t.is(fileCalls.length, 1, 'a small file goes in one chunk')
+  t.is(fileCalls[0].params.chunkIndex, 0)
+  t.is(fileCalls[0].params.lastChunk, true)
+  t.absent('uploadId' in fileCalls[0].params)
 })
 
 test('handlers: downloadWorkOrderFile 404s for unknown file id', async (t) => {
@@ -163,18 +216,15 @@ test('handlers: downloadWorkOrderFile streams blob content with content-type hea
   const { ctx } = buildCtx({ wo })
 
   const headers = {}
-  let sent
-  const rep = {
-    header: (k, v) => { headers[k] = v },
-    send: (buf) => { sent = buf }
-  }
-  await handlers.downloadWorkOrderFile(ctx, {
+  const rep = { header: (k, v) => { headers[k] = v } }
+  const body = await handlers.downloadWorkOrderFile(ctx, {
     ...userMeta(),
     params: { id: 'wo-1', fileId: 'f-1' }
   }, rep)
   t.is(headers['content-type'], 'image/png')
   t.is(headers['content-disposition'], 'attachment; filename="photo.png"')
-  t.is(Buffer.compare(sent, Buffer.from('hello')), 0)
+  t.is(headers['content-length'], 5)
+  t.is(Buffer.compare(await readAll(body), Buffer.from('hello')), 0)
 })
 
 test('handlers: deleteWorkOrderFile removes blob + strips metadata', async (t) => {
@@ -234,8 +284,184 @@ test('handlers: uploadWorkOrderFile and deleteWorkOrderFile 400 ERR_WO_LOCKED on
 test('handlers: downloadWorkOrderFile still serves files of a locked WO', async (t) => {
   const wo = { id: 'wo-1', info: { status: 'closed', locked: true, files: [{ id: 'f-1', name: 'a.txt', mime: 'text/plain', blobRef: 'ref' }] } }
   const { ctx } = buildCtx({ wo })
-  let sent
-  const rep = { header: () => {}, send: (b) => { sent = b } }
-  await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, rep)
-  t.is(sent.toString(), 'hello')
+  const rep = { header: () => {} }
+  const body = await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, rep)
+  t.is((await readAll(body)).toString(), 'hello')
+})
+
+const upload = (ctx, file) => handlers.uploadWorkOrderFile(ctx, {
+  ...userMeta(),
+  params: { id: 'wo-1' },
+  file: async () => file
+})
+
+const chunkSizes = (fileCalls) => fileCalls
+  .filter(c => c.method === 'storeFile')
+  .map(c => Buffer.from(c.params.contentBase64, 'base64').length)
+
+test('files: uploadWorkOrderFile sends a large file in ordered 4 MiB chunks under one uploadId', async (t) => {
+  const content = archive(ZIP, 9 * MiB + 1)
+  const { ctx, fileCalls, stored, pushed } = buildCtx()
+  const meta = await upload(ctx, mockFile('application/zip', content, 'logs.zip'))
+
+  const calls = fileCalls.filter(c => c.method === 'storeFile').map(c => c.params)
+  t.alike(calls.map(c => c.chunkIndex), [0, 1, 2])
+  t.alike(calls.map(c => c.lastChunk), [false, false, true])
+  t.alike(chunkSizes(fileCalls), [4 * MiB, 4 * MiB, MiB + 1])
+  t.absent('uploadId' in calls[0], 'chunk 0 starts the upload')
+  t.is(calls[1].uploadId, 'up-1')
+  t.is(calls[2].uploadId, 'up-1')
+  t.ok(Buffer.compare(stored(), content) === 0, 'rack received the file byte-identical')
+  t.is(meta.size, content.length)
+  t.is(pushed[0].params[0].info.files[0].id, 'file-1', 'file meta from the last chunk is attached to the WO')
+})
+
+test('files: a file of exactly one chunk is sent as a single last chunk', async (t) => {
+  const { ctx, fileCalls } = buildCtx()
+  await upload(ctx, mockFile('application/zip', archive(ZIP, 4 * MiB)))
+  t.alike(chunkSizes(fileCalls), [4 * MiB])
+  t.is(fileCalls[0].params.lastChunk, true)
+})
+
+test('files: the upload holds at most one chunk before sending it', async (t) => {
+  const part = mockFile('application/zip', archive(ZIP, 20 * MiB), 'big.zip', { pieceBytes: 256 * 1024 })
+  const pulledAtStore = []
+  const { ctx } = buildCtx({ onStore: () => pulledAtStore.push(part.pulled) })
+  await upload(ctx, part)
+  pulledAtStore.forEach((pulled, i) => {
+    t.ok(pulled <= (i + 1) * 4 * MiB + 256 * 1024, `chunk ${i}: read ${pulled} bytes before sending`)
+  })
+})
+
+test('files: an empty file is refused before any rack call', async (t) => {
+  const { ctx, fileCalls } = buildCtx()
+  const err = await upload(ctx, mockFile('text/plain', '')).catch(e => e)
+  t.is(err.message, 'ERR_WO_FILE_CONTENT_REQUIRED')
+  t.is(err.statusCode, 400)
+  t.alike(fileCalls, [])
+})
+
+test('files: a file over the cap fails with 413 without reading or sending the rest', async (t) => {
+  const { ctx, fileCalls } = buildCtx({ conf: { workOrderFileMaxBytes: 5 * MiB } })
+  const part = mockFile('application/zip', archive(ZIP, 12 * MiB))
+  const err = await upload(ctx, part).catch(e => e)
+  t.is(err.message, 'ERR_FILE_TOO_LARGE')
+  t.is(err.statusCode, 413)
+  t.ok(part.pulled <= 5 * MiB + 64 * 1024, 'stopped reading at the cap')
+  t.alike(chunkSizes(fileCalls), [4 * MiB], 'only the chunk before the cap went out')
+})
+
+test('files: a stream truncated by the multipart limit fails with 413', async (t) => {
+  const { ctx, fileCalls } = buildCtx()
+  const err = await upload(ctx, mockFile('application/zip', archive(ZIP, 1024), 'a.zip', { truncated: true })).catch(e => e)
+  t.is(err.message, 'ERR_FILE_TOO_LARGE')
+  t.is(err.statusCode, 413)
+  t.alike(fileCalls, [], 'the last chunk is never sent')
+})
+
+test('files: archive MIME types are checked against the first bytes', async (t) => {
+  const exe = buildCtx()
+  const err = await upload(exe.ctx, mockFile('application/zip', archive(MZ, 1024), 'setup.zip')).catch(e => e)
+  t.is(err.message, 'ERR_FILE_SIGNATURE_MISMATCH')
+  t.is(err.statusCode, 400)
+  t.alike(exe.fileCalls, [], 'nothing sent to the rack')
+
+  const wrongKind = buildCtx()
+  await t.exception(() => upload(wrongKind.ctx, mockFile('application/vnd.rar', archive(ZIP, 1024))), /ERR_FILE_SIGNATURE_MISMATCH/)
+
+  const octet = buildCtx()
+  await t.exception(() => upload(octet.ctx, mockFile('application/octet-stream', 'plain text, not an archive')), /ERR_FILE_SIGNATURE_MISMATCH/)
+
+  const rar = buildCtx()
+  const meta = await upload(rar.ctx, mockFile('application/octet-stream', archive(RAR5, 2048), 'logs.rar'))
+  t.is(meta.id, 'file-1', 'a .rar sent as octet-stream is accepted')
+
+  const png = buildCtx()
+  await upload(png.ctx, mockFile('image/png', 'AAAA'))
+  t.pass('non-archive types are not sniffed')
+})
+
+test('files: a busy chunk is retried and the upload completes', async (t) => {
+  const { ctx, fileCalls, stored } = buildCtx({ storeFails: { 2: '[HRPC_ERR]=[HRPC_ERR]=ERR_FILE_UPLOAD_BUSY' } })
+  const content = archive(ZIP, 5 * MiB)
+  await upload(ctx, mockFile('application/zip', content))
+  t.alike(fileCalls.map(c => c.params.chunkIndex), [0, 1, 1])
+  t.ok(Buffer.compare(stored(), content) === 0)
+})
+
+test('files: a timed-out middle chunk is resent; a timed-out last chunk is not', async (t) => {
+  const mid = buildCtx({ storeFails: { 1: 'TIMEOUT_EXCEEDED: request timed out' } })
+  await upload(mid.ctx, mockFile('application/zip', archive(ZIP, 5 * MiB)))
+  t.alike(mid.fileCalls.map(c => c.params.chunkIndex), [0, 0, 1], 'chunk 0 resent after a timeout')
+
+  const last = buildCtx({ storeFails: { 2: 'TIMEOUT_EXCEEDED: request timed out' } })
+  const err = await upload(last.ctx, mockFile('application/zip', archive(ZIP, 5 * MiB))).catch(e => e)
+  t.is(err.message, 'TIMEOUT_EXCEEDED')
+  t.is(err.statusCode, 504)
+  t.alike(last.fileCalls.map(c => c.params.chunkIndex), [0, 1], 'the last chunk is not resent')
+  t.alike(last.pushed, [], 'WO untouched')
+})
+
+test('files: retries stop after the configured attempts', async (t) => {
+  const busy = '[HRPC_ERR]=ERR_FILE_UPLOAD_BUSY'
+  const { ctx, fileCalls } = buildCtx({ conf: { workOrderFileChunkAttempts: 3 }, storeFails: { 1: busy, 2: busy, 3: busy } })
+  await t.exception(() => upload(ctx, mockFile('text/plain', 'hello')), /ERR_FILE_UPLOAD_BUSY/)
+  t.is(fileCalls.length, 3)
+})
+
+test('files: rack errors are unwrapped and mapped to HTTP statuses', async (t) => {
+  const cases = [
+    ['[HRPC_ERR]=[HRPC_ERR]=ERR_FILE_TOO_LARGE', 'ERR_FILE_TOO_LARGE', 413],
+    ['[HRPC_ERR]=[HRPC_ERR]=ERR_WO_LOCKED', 'ERR_WO_LOCKED', 400],
+    ['[HRPC_ERR]=[HRPC_ERR]=ERR_FILE_SIGNATURE_MISMATCH', 'ERR_FILE_SIGNATURE_MISMATCH', 400],
+    ['[HRPC_ERR]=[HRPC_ERR]=ERR_FILE_UPLOAD_NOT_FOUND', 'ERR_FILE_UPLOAD_NOT_FOUND', undefined],
+    ['something odd', 'ERR_WO_FILE_RACK_FAILED', undefined]
+  ]
+  for (const [raw, code, status] of cases) {
+    const { ctx, fileCalls } = buildCtx({ storeFails: { 1: raw } })
+    const err = await upload(ctx, mockFile('text/plain', 'hello')).catch(e => e)
+    t.is(err.message, code, raw)
+    t.is(err.statusCode, status, `${code} status`)
+    t.is(fileCalls.length, 1, `${code} is not retried`)
+  }
+})
+
+test('files: with several orks only the one holding the WO rack is used', async (t) => {
+  const { ctx, stored } = buildCtx({ orks: [{ rpcPublicKey: 'other' }, { rpcPublicKey: 'k' }] })
+  const content = archive(ZIP, 5 * MiB)
+  const meta = await upload(ctx, mockFile('application/zip', content))
+  t.is(meta.id, 'file-1')
+  t.ok(Buffer.compare(stored(), content) === 0)
+})
+
+test('files: downloadWorkOrderFile streams a large file in ranges, one range at a time', async (t) => {
+  const content = archive(ZIP, 9 * MiB + 3)
+  const wo = { id: 'wo-1', info: { status: 'open', files: [{ id: 'f-1', name: 'logs.zip', mime: 'application/zip', size: content.length }] } }
+  const { ctx, fileCalls } = buildCtx({ wo, blob: content })
+  const headers = {}
+  const body = await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, { header: (k, v) => { headers[k] = v } })
+
+  t.is(fileCalls.length, 1, 'only the first range is read before the response starts')
+  t.is(headers['content-length'], content.length)
+  t.ok(Buffer.compare(await readAll(body), content) === 0, 'byte-identical')
+  t.alike(fileCalls.map(c => c.params.offset), [0, 4 * MiB, 8 * MiB])
+  t.ok(fileCalls.every(c => c.params.length === 4 * MiB && c.params.fileId === 'f-1'))
+})
+
+test('files: downloadWorkOrderFile 404s before responding when the blob is gone', async (t) => {
+  const wo = { id: 'wo-1', info: { status: 'open', files: [{ id: 'f-1', name: 'a.zip', mime: 'application/zip', size: 10 }] } }
+  const { ctx } = buildCtx({ wo, blob: Buffer.alloc(0) })
+  const err = await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, { header: () => {} }).catch(e => e)
+  t.is(err.message, 'ERR_WO_FILE_NOT_FOUND')
+  t.is(err.statusCode, 404)
+})
+
+test('files: a file record without a size is read whole, as before', async (t) => {
+  const wo = { id: 'wo-1', info: { status: 'open', files: [{ id: 'f-1', name: 'a.txt', mime: 'text/plain' }] } }
+  const { ctx, fileCalls } = buildCtx({ wo })
+  const headers = {}
+  const body = await handlers.downloadWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }, { header: (k, v) => { headers[k] = v } })
+  t.is(body.toString(), 'hello')
+  t.is(headers['content-length'], 5)
+  t.absent('offset' in fileCalls[0].params)
 })

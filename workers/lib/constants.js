@@ -77,13 +77,37 @@ const IN_OPERATION_STATUS = 'in_operation'
 const FILE_TYPES = { WORK_ORDER: 'work_order' }
 const WORK_ORDER_ACTION_WAIT_ATTEMPTS = 8
 const WORK_ORDER_ACTION_WAIT_MS = 1000
-const WORK_ORDER_FILE_MAX_BYTES_DEFAULT = 10 * 1024 * 1024
+const WORK_ORDER_FILE_MAX_BYTES_DEFAULT = 50 * 1024 * 1024
 const WORK_ORDER_FILE_COUNT_CAP_DEFAULT = 20
 const WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT = [
   'image/png', 'image/jpeg', 'image/webp', 'image/gif',
   'image/heic', 'image/heif',
-  'application/pdf', 'text/plain', 'text/csv', 'application/json'
+  'application/pdf', 'text/plain', 'text/csv', 'application/json',
+  'application/zip', 'application/x-zip-compressed',
+  'application/vnd.rar', 'application/x-rar-compressed',
+  'application/octet-stream'
 ]
+// Declared MIME -> the archive its content must be. null accepts any known
+// archive, since browsers often send application/octet-stream for .rar.
+// Mirrors the WO rack, which checks again and stores the detected MIME.
+const WORK_ORDER_FILE_ARCHIVE_MIMES = {
+  'application/zip': 'application/zip',
+  'application/x-zip-compressed': 'application/zip',
+  'application/vnd.rar': 'application/vnd.rar',
+  'application/x-rar-compressed': 'application/vnd.rar',
+  'application/octet-stream': null
+}
+const WORK_ORDER_FILE_ARCHIVE_SIGNATURES = [
+  { mime: 'application/zip', bytes: [0x50, 0x4b, 0x03, 0x04] },
+  { mime: 'application/zip', bytes: [0x50, 0x4b, 0x05, 0x06] },
+  { mime: 'application/vnd.rar', bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00] },
+  { mime: 'application/vnd.rar', bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00] }
+]
+// Files move to and from the WO rack in pieces of this size, so a 50 MiB
+// file never sits whole in app-node memory. The rack accepts up to 8 MiB.
+const WORK_ORDER_FILE_CHUNK_BYTES = 4 * 1024 * 1024
+const WORK_ORDER_FILE_CHUNK_ATTEMPTS = 4
+const WORK_ORDER_FILE_CHUNK_RETRY_DELAY_MS = 1000
 
 const AUTH_LEVELS = {
   READ: 'r',
@@ -1608,6 +1632,11 @@ module.exports = {
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
   WORK_ORDER_FILE_COUNT_CAP_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
+  WORK_ORDER_FILE_ARCHIVE_MIMES,
+  WORK_ORDER_FILE_ARCHIVE_SIGNATURES,
+  WORK_ORDER_FILE_CHUNK_BYTES,
+  WORK_ORDER_FILE_CHUNK_ATTEMPTS,
+  WORK_ORDER_FILE_CHUNK_RETRY_DELAY_MS,
   WORK_ORDER_EXPORT_FORMATS,
   RMA_COLUMNS,
   MINER_MODEL_DISPLAY_NAMES,

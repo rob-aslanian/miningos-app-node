@@ -11,6 +11,7 @@ const {
 } = require('../../constants')
 const { getWorkOrderRackId, assertWorkOrderUnlocked } = require('../lib/work.orders')
 const { safeContentDispositionFilename } = require('../lib/queryUtils')
+const { fileError, storeWorkOrderFile, loadWorkOrderFile } = require('../lib/work.order.files')
 
 async function _loadWorkOrder (ctx, id) {
   const results = await ctx.dataProxy.requestData('listThings', {
@@ -69,30 +70,13 @@ async function uploadWorkOrderFile (ctx, req) {
     throw err
   }
 
-  const buf = await part.toBuffer()
-  const max = ctx.conf.workOrderFileMaxBytes || WORK_ORDER_FILE_MAX_BYTES_DEFAULT
-  if (buf.length > max) {
-    const err = new Error('ERR_FILE_TOO_LARGE')
-    err.statusCode = 413
-    throw err
-  }
-
-  const voter = req._info.user.metadata.email
-  const rackId = await getWorkOrderRackId(ctx)
-  const storeResults = await ctx.dataProxy.requestData('storeFile', {
-    type: FILE_TYPES.WORK_ORDER,
-    rackId,
+  const meta = await storeWorkOrderFile(ctx, part, {
+    rackId: await getWorkOrderRackId(ctx),
     workOrderId: req.params.id,
-    name: part.filename,
-    mime: part.mimetype,
-    contentBase64: buf.toString('base64'),
-    user: voter
+    user: req._info.user.metadata.email,
+    maxBytes: ctx.conf.workOrderFileMaxBytes || WORK_ORDER_FILE_MAX_BYTES_DEFAULT
   })
-  const meta = storeResults.find(r => r && r.id)
-  if (!meta) {
-    const failed = storeResults.find(r => r && r.error)
-    throw new Error(failed?.error || 'ERR_WO_FILE_STORE_FAILED')
-  }
+  if (!meta?.id) throw fileError('ERR_WO_FILE_STORE_FAILED', 502)
 
   const files = [...(wo.info?.files || []), meta]
   await _pushWorkOrderUpdate(ctx, req, { files })
@@ -114,22 +98,15 @@ async function downloadWorkOrderFile (ctx, req, rep) {
     throw err
   }
 
-  const loaded = await ctx.dataProxy.requestData('loadFile', {
-    type: FILE_TYPES.WORK_ORDER,
+  const body = await loadWorkOrderFile(ctx, file, {
     rackId: await getWorkOrderRackId(ctx),
-    workOrderId: wo.id,
-    fileId: req.params.fileId
+    workOrderId: wo.id
   })
-  const got = loaded.find(r => r && r.contentBase64)
-  if (!got) {
-    const err = new Error('ERR_WO_FILE_NOT_FOUND')
-    err.statusCode = 404
-    throw err
-  }
 
   rep.header('content-type', file.mime)
   rep.header('content-disposition', `attachment; filename="${safeContentDispositionFilename(file.name)}"`)
-  rep.send(Buffer.from(got.contentBase64, 'base64'))
+  rep.header('content-length', Buffer.isBuffer(body) ? body.length : file.size)
+  return body
 }
 
 async function deleteWorkOrderFile (ctx, req) {
