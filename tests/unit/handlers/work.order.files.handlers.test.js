@@ -57,8 +57,10 @@ function archive (head, bytes) {
 }
 
 // A WO rack with chunk mode and ranged reads. storeFails maps a call number
-// (1-based) to the error the rack throws on that call.
-function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], storeFails = {}, blob, onStore = () => {} } = {}) {
+// (1-based) to the error the rack throws on that call. An updateThing push is
+// applied to the WO, as the instant action is, unless pushResult overrides
+// its answer; setWo swaps the WO a later read returns.
+function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], storeFails = {}, blob, onStore = () => {}, pushResult } = {}) {
   const pushed = []
   const fileCalls = []
   const uploads = new Map()
@@ -76,7 +78,7 @@ function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], st
       const chunk = Buffer.from(params.contentBase64, 'base64')
       let up
       if (params.chunkIndex === 0) {
-        up = { id: `up-${uploads.size + 1}`, parts: [] }
+        up = { id: `up-${uploads.size + 1}`, n: uploads.size + 1, parts: [] }
         uploads.set(up.id, up)
       } else {
         up = uploads.get(params.uploadId)
@@ -86,7 +88,7 @@ function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], st
       const size = up.parts.reduce((n, b) => n + b.length, 0)
       if (!params.lastChunk) return { uploadId: up.id, chunkIndex: params.chunkIndex, size }
       up.content = Buffer.concat(up.parts)
-      return { id: 'file-1', name: params.name, mime: params.mime, size, blobRef: { blockMap: true }, ts: 100, user: params.user }
+      return { id: `file-${up.n}`, name: params.name, mime: params.mime, size, blobRef: { blockMap: true }, ts: 100, user: params.user }
     }
     if (method === 'loadFile') {
       const content = blob ?? Buffer.from('hello')
@@ -95,7 +97,12 @@ function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], st
       return { contentBase64: buf.toString('base64'), offset: params.offset, length: buf.length, size: content.length }
     }
     if (method === 'removeFile') return { cleared: true }
-    if (method === 'pushAction') { pushed.push(params); return { id: 'act-1', errors: [] } }
+    if (method === 'pushAction') {
+      pushed.push(params)
+      if (pushResult) return pushResult
+      if (wo && params.action === 'updateThing') wo = { ...wo, info: { ...wo.info, ...params.params[0].info } }
+      return { id: 'act-1', errors: [] }
+    }
     return null
   }
   const ctx = createMockCtxWithOrks(orks, handler)
@@ -103,7 +110,7 @@ function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], st
   ctx.conf = { ...ctx.conf, workOrderFileChunkRetryDelayMs: 0, ...conf }
   ctx._workOrderRackId = RACK
   const stored = () => [...uploads.values()].find(u => u.content)?.content
-  return { ctx, pushed, fileCalls, stored }
+  return { ctx, pushed, fileCalls, stored, getWo: () => wo, setWo: (next) => { wo = next } }
 }
 
 async function readAll (body) {
@@ -464,4 +471,66 @@ test('files: a file record without a size is read whole, as before', async (t) =
   t.is(body.toString(), 'hello')
   t.is(headers['content-length'], 5)
   t.absent('offset' in fileCalls[0].params)
+})
+
+test('files: concurrent uploads to one WO keep every file', async (t) => {
+  const { ctx, getWo } = buildCtx({ wo: { ...OPEN_WO, info: { status: 'open', files: [] } } })
+  const upload = (name) => handlers.uploadWorkOrderFile(ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1' },
+    file: async () => mockFile('text/plain', `content of ${name}`, name)
+  })
+
+  const metas = await Promise.all([upload('a.txt'), upload('b.txt'), upload('c.txt')])
+
+  t.alike(getWo().info.files.map(f => f.id).sort(), metas.map(m => m.id).sort(), 'every upload is on the WO')
+  t.is(new Set(metas.map(m => m.id)).size, 3)
+  t.is(ctx._workOrderFilesTurns.size, 0, 'finished turns are forgotten')
+})
+
+test('files: a delete racing an upload keeps the upload and drops the deleted file', async (t) => {
+  const { ctx, getWo } = buildCtx({ wo: { ...OPEN_WO, info: { status: 'open', files: [{ id: 'f-old', blobRef: 'ref' }] } } })
+
+  await Promise.all([
+    handlers.uploadWorkOrderFile(ctx, {
+      ...userMeta(),
+      params: { id: 'wo-1' },
+      file: async () => mockFile('text/plain', 'new', 'new.txt')
+    }),
+    handlers.deleteWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-old' } })
+  ])
+
+  t.alike(getWo().info.files.map(f => f.id), ['file-1'])
+})
+
+test('files: a WO locked while the file streams is not written', async (t) => {
+  const built = buildCtx({
+    wo: { ...OPEN_WO, info: { status: 'open', files: [] } },
+    onStore: (params) => {
+      if (params.lastChunk) built.setWo({ ...OPEN_WO, info: { status: 'open', locked: true, files: [] } })
+    }
+  })
+
+  const err = await handlers.uploadWorkOrderFile(built.ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1' },
+    file: async () => mockFile('text/plain', 'AAAA')
+  }).catch(e => e)
+
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.alike(built.pushed, [], 'files list untouched')
+})
+
+test('files: an upload fails when the files write is refused', async (t) => {
+  const { ctx } = buildCtx({ pushResult: { id: null, errors: ['ERR_WO_LOCKED'] } })
+
+  const err = await handlers.uploadWorkOrderFile(ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1' },
+    file: async () => mockFile('text/plain', 'AAAA')
+  }).catch(e => e)
+
+  t.is(err.message, 'ERR_WO_FILE_ATTACH_FAILED:ERR_WO_LOCKED')
+  t.is(err.statusCode, 409)
+  t.is(ctx._workOrderFilesTurns.size, 0, 'a failed turn does not hold up the next one')
 })
