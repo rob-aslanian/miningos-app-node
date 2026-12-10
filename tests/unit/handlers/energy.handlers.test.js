@@ -13,7 +13,8 @@ const {
 const {
   RPC_METHODS,
   WORKER_TYPES,
-  ELECTRICITY_EXT_DATA_KEYS
+  ELECTRICITY_EXT_DATA_KEYS,
+  CONSUMPTION_EXT_DATA_KEYS
 } = require('../../../workers/lib/constants')
 const { withDataProxy } = require('../helpers/mockHelpers')
 
@@ -331,6 +332,166 @@ test('getEnergyConsumption - keeps null values as null and zeros as zeros', asyn
   t.is(row.cduConsumptionMWh, null, 'a cleared value is returned as null')
   t.is(row.rectifier1ConsumptionMWh, 0)
   t.ok('cduConsumptionMWh' in row)
+})
+
+function mergeCtx ({ manual = [], auto = [], featureConfig, onCall } = {}) {
+  return consumptionCtx({
+    featureConfig,
+    jRequest: async (key, method, payload) => {
+      if (onCall) onCall(method, payload)
+      if (method === RPC_METHODS.GET_HISTORICAL_LOGS) return typeof manual === 'function' ? manual() : manual
+      if (method === RPC_METHODS.GET_WRK_EXT_DATA) return typeof auto === 'function' ? auto() : auto
+      return []
+    }
+  })
+}
+
+const consRange = { query: { start: CONS_H0, end: CONS_H0 + 3 * CONS_HOUR } }
+
+test('getEnergyConsumption - asks the consumption worker for the automatic hours of the range', async (t) => {
+  const calls = []
+  const ctx = mergeCtx({ onCall: (method, payload) => calls.push({ method, payload }) })
+
+  await getEnergyConsumption(ctx, consRange)
+
+  const autoCall = calls.find(c => c.method === RPC_METHODS.GET_WRK_EXT_DATA)
+  t.alike(autoCall.payload, {
+    type: WORKER_TYPES.CONSUMPTION,
+    query: { key: CONSUMPTION_EXT_DATA_KEYS.HOURLY, start: consRange.query.start, end: consRange.query.end }
+  })
+})
+
+test('getEnergyConsumption - without automatic hours the manual records are served as before', async (t) => {
+  const manual = [{ ...consEntry(CONS_H0), updatedAt: 7 }]
+  const [row, ...rest] = await getEnergyConsumption(mergeCtx({ manual }), consRange)
+
+  t.is(rest.length, 0)
+  t.alike(row, { ...consEntry(CONS_H0), updatedAt: 7, source: 'manual' })
+})
+
+test('getEnergyConsumption - serves automatic hours that have no manual record', async (t) => {
+  const auto = [{ ...consEntry(CONS_H0 + CONS_HOUR, 2), samples: { cdu: 720, rectifier1: 720, rectifier2: 720 }, updatedAt: 9 }]
+  const manual = [{ ...consEntry(CONS_H0), updatedAt: 7 }]
+
+  const result = await getEnergyConsumption(mergeCtx({ manual, auto }), consRange)
+
+  t.alike(result.map(r => r.ts), [CONS_H0, CONS_H0 + CONS_HOUR])
+  t.alike(result[1], { ...consEntry(CONS_H0 + CONS_HOUR, 2), updatedAt: 9, source: 'auto' })
+})
+
+test('getEnergyConsumption - manual values win over the automatic ones of the same hour', async (t) => {
+  const manual = [{ ...consEntry(CONS_H0, 3), updatedAt: 7 }]
+  const auto = [{ ...consEntry(CONS_H0, 2), updatedAt: 9 }]
+
+  const [row] = await getEnergyConsumption(mergeCtx({ manual, auto }), consRange)
+
+  t.alike(row, { ...consEntry(CONS_H0, 3), updatedAt: 7, source: 'manual' })
+})
+
+test('getEnergyConsumption - a manual zero is a value and is not replaced', async (t) => {
+  const manual = [{ ts: CONS_H0, totalConsumptionMWh: 5, cduConsumptionMWh: 0, rectifier1ConsumptionMWh: 0, rectifier2ConsumptionMWh: 0, updatedAt: 7 }]
+  const auto = [{ ...consEntry(CONS_H0, 2), updatedAt: 9 }]
+
+  const [row] = await getEnergyConsumption(mergeCtx({ manual, auto }), consRange)
+
+  t.is(row.totalConsumptionMWh, 5)
+  t.is(row.cduConsumptionMWh, 0)
+  t.is(row.rectifier1ConsumptionMWh, 0)
+  t.is(row.source, 'manual')
+})
+
+test('getEnergyConsumption - values never entered or cleared fall back to the automatic ones', async (t) => {
+  const manual = [{ ts: CONS_H0, totalConsumptionMWh: 50, cduConsumptionMWh: null, updatedAt: 7 }]
+  const auto = [{ ...consEntry(CONS_H0, 2), updatedAt: 9 }]
+
+  const [row] = await getEnergyConsumption(mergeCtx({ manual, auto }), consRange)
+
+  t.alike(row, {
+    ts: CONS_H0,
+    totalConsumptionMWh: 50,
+    cduConsumptionMWh: 2,
+    rectifier1ConsumptionMWh: 8,
+    rectifier2ConsumptionMWh: 8,
+    updatedAt: 9,
+    source: 'mixed'
+  })
+})
+
+test('getEnergyConsumption - a cleared value stays null when no automatic one exists', async (t) => {
+  const manual = [{ ts: CONS_H0, totalConsumptionMWh: 50, cduConsumptionMWh: null, updatedAt: 7 }]
+  const auto = [{ ts: CONS_H0, totalConsumptionMWh: 20, rectifier1ConsumptionMWh: 8, updatedAt: 9 }]
+
+  const [row] = await getEnergyConsumption(mergeCtx({ manual, auto }), consRange)
+
+  t.is(row.cduConsumptionMWh, null)
+  t.is(row.rectifier1ConsumptionMWh, 8)
+  t.absent('rectifier2ConsumptionMWh' in row)
+  t.is(row.source, 'mixed')
+})
+
+test('getEnergyConsumption - serves the manual hours when the automatic read fails', async (t) => {
+  const manual = [{ ...consEntry(CONS_H0), updatedAt: 7 }]
+  const ctx = mergeCtx({ manual, auto: () => { throw new Error('ERR_TIMEOUT') } })
+
+  const result = await getEnergyConsumption(ctx, consRange)
+
+  t.alike(result, [{ ...consEntry(CONS_H0), updatedAt: 7, source: 'manual' }])
+})
+
+test('getEnergyConsumption - ignores automatic rows that are unusable', async (t) => {
+  const auto = [
+    null,
+    { hashrateHistory: [] },
+    { ts: CONS_H0, totalConsumptionMWh: -1, cduConsumptionMWh: 'x', updatedAt: 9 },
+    { ...consEntry(CONS_H0 + CONS_HOUR + 60000), updatedAt: 9 },
+    { ...consEntry(CONS_H0 + 9 * CONS_HOUR), updatedAt: 9 },
+    { ...consEntry(CONS_H0 + 2 * CONS_HOUR), updatedAt: 9 }
+  ]
+
+  const result = await getEnergyConsumption(mergeCtx({ auto }), consRange)
+
+  t.alike(result.map(r => r.ts), [CONS_H0 + 2 * CONS_HOUR])
+})
+
+test('getEnergyConsumption - automatic hours off the site hour grid are left out', async (t) => {
+  const auto = [{ ...consEntry(CONS_H0), updatedAt: 9 }, { ...consEntry(CONS_H0 + CONS_HOUR / 2), updatedAt: 9 }]
+  const ctx = mergeCtx({ auto, featureConfig: { lockedTimezone: 'Asia/Kolkata' } })
+
+  const result = await getEnergyConsumption(ctx, consRange)
+
+  t.alike(result.map(r => r.ts), [CONS_H0 + CONS_HOUR / 2])
+})
+
+test('getEnergyConsumption - the latest automatic record of an hour wins across orks', async (t) => {
+  let call = 0
+  const ctx = consumptionCtx({
+    orks: [{ rpcPublicKey: 'key1' }, { rpcPublicKey: 'key2' }],
+    jRequest: async (key, method) => {
+      if (method !== RPC_METHODS.GET_WRK_EXT_DATA) return []
+      return [{ ...consEntry(CONS_H0, ++call), updatedAt: key === 'key1' ? 5 : 3 }]
+    }
+  })
+
+  const [row] = await getEnergyConsumption(ctx, consRange)
+
+  t.is(row.updatedAt, 5)
+  t.is(row.source, 'auto')
+})
+
+test('getEnergyConsumption - a newer unusable automatic record does not displace a usable one', async (t) => {
+  const ctx = consumptionCtx({
+    orks: [{ rpcPublicKey: 'key1' }, { rpcPublicKey: 'key2' }],
+    jRequest: async (key, method) => {
+      if (method !== RPC_METHODS.GET_WRK_EXT_DATA) return []
+      return key === 'key1'
+        ? [{ ...consEntry(CONS_H0), updatedAt: 3 }]
+        : [{ ts: CONS_H0, totalConsumptionMWh: -1, updatedAt: 5 }]
+    }
+  })
+
+  const result = await getEnergyConsumption(ctx, consRange)
+
+  t.alike(result, [{ ...consEntry(CONS_H0), updatedAt: 3, source: 'auto' }])
 })
 
 test('getEnergyConsumption - throws when every ork fails', async (t) => {

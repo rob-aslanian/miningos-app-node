@@ -991,8 +991,9 @@ const MANUAL_CONSUMPTION_FIELD = 'totalConsumptionMWh'
 // Meter ids are matched loosely: config may say 'CCM' for the 'ccm' by-meter key.
 const normalizeMeterKey = (id) => String(id).toLowerCase().replace(/[^a-z0-9]/g, '')
 
-// Manual MWh per hour start from the DCS worker's consumption log. Hours whose
-// value was never entered (or was cleared) are absent, not zero.
+// MWh per hour start of the manually logged load, as /auth/energy/consumption
+// serves it: the value entered on the DCS worker's consumption log, or the
+// automatic reading of an hour with none. Hours with neither are absent, not zero.
 async function fetchManualConsumptionByHour (ctx, start, end) {
   const records = await getEnergyConsumption(ctx, { query: { start, end } })
   const byHour = new Map()
@@ -1017,7 +1018,8 @@ async function fetchMeterPowerByHour (ctx, req, meterKey) {
 
 /**
  * Consumption of one phase, built hour by hour and then rolled up like the
- * site series. A `manual` phase is the hourly MWh logged on the DCS worker; a
+ * site series. A `manual` phase is the hourly MWh logged on the DCS worker,
+ * with the automatic reading filling the hours nobody entered; a
  * `remainder` phase is its meter minus those manual entries, since the
  * manually logged load is fed through that meter. A `remainder` hour with no
  * manual entry reads that entry as 0 (the meter is still the phase's own load
@@ -2156,7 +2158,8 @@ const INVENTORY_AGGR_FIELDS = {
   [AGGR_FIELDS.MINER_INVENTORY_LOCATION]: 1,
   [AGGR_FIELDS.SPARE_PARTS_CNT]: 1,
   [AGGR_FIELDS.SPARE_PART_INVENTORY_STATUS]: 1,
-  [AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION]: 1
+  [AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION]: 1,
+  [AGGR_FIELDS.SEATED_PARTS_TANK]: 1
 }
 
 async function getInventorySummary (ctx, req) {
@@ -2179,6 +2182,8 @@ function processInventorySummary (results) {
   const miners = { byStatus: {}, byLocation: {} }
   const spareParts = {}
   for (const type of SPARE_PART_TYPES) spareParts[type] = { total: 0, byStatus: {}, byLocation: {} }
+  const seatedParts = {}
+  for (const type of SPARE_PART_TYPES) seatedParts[type] = { total: 0, byTank: {} }
 
   for (const orkResult of results) {
     const minerEntry = extractKeyEntry(orkResult, 0)
@@ -2193,10 +2198,15 @@ function processInventorySummary (results) {
       spareParts[type].total += Number(entry[AGGR_FIELDS.SPARE_PARTS_CNT]) || 0
       mergeGroupedField(spareParts[type].byStatus, entry[AGGR_FIELDS.SPARE_PART_INVENTORY_STATUS])
       mergeGroupedField(spareParts[type].byLocation, entry[AGGR_FIELDS.SPARE_PART_INVENTORY_LOCATION])
+      mergeGroupedField(seatedParts[type].byTank, entry[AGGR_FIELDS.SEATED_PARTS_TANK])
     })
   }
 
-  return { miners, spareParts }
+  for (const seated of Object.values(seatedParts)) {
+    seated.total = Object.values(seated.byTank).reduce((sum, count) => sum + (Number(count) || 0), 0)
+  }
+
+  return { miners, spareParts, seatedParts }
 }
 
 const MINERS_BY_TYPE_AGGR_FIELDS = {

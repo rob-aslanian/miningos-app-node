@@ -2807,6 +2807,43 @@ test('getInventorySummary - empty results yield zeroed shape', async (t) => {
   t.pass()
 })
 
+test('getInventorySummary - reports seated parts per tank for each part type', async (t) => {
+  let payload = null
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'a' }, { rpcPublicKey: 'b' }] },
+    net_r0: {
+      jRequest: async (key, method, p) => {
+        payload = p
+        return key === 'a'
+          ? [[], [{ spare_parts_cnt_aggr: 4, seated_parts_tank_group_cnt_aggr: { 1: 148, 2: 150 } }], [{ seated_parts_tank_group_cnt_aggr: { 1: 10 } }], [{ spare_parts_cnt_aggr: 9 }]]
+          : [[], [{ seated_parts_tank_group_cnt_aggr: { 2: 1 } }], [], []]
+      }
+    }
+  })
+
+  const result = await getInventorySummary(mockCtx, { query: {} })
+
+  t.is(payload.aggrFields.seated_parts_tank_group_cnt_aggr, 1, 'should request the seated count')
+  t.alike(result.seatedParts.controller, { total: 299, byTank: { 1: 148, 2: 151 } }, 'sums tanks across orks')
+  t.alike(result.seatedParts.hashboard, { total: 10, byTank: { 1: 10 } })
+  t.alike(result.seatedParts.psu, { total: 0, byTank: {} }, 'a type with nothing seated is zeroed')
+  t.is(result.spareParts.controller.total, 4, 'spare totals are untouched by the seated count')
+  t.is(result.spareParts.psu.total, 9)
+})
+
+test('getInventorySummary - seated parts default to zero when the workers report none', async (t) => {
+  const mockCtx = withDataProxy({
+    conf: { orks: [{ rpcPublicKey: 'a' }] },
+    net_r0: { jRequest: async () => [[], [{ spare_parts_cnt_aggr: 3, seated_parts_tank_group_cnt_aggr: null }], [], []] }
+  })
+  const result = await getInventorySummary(mockCtx, { query: {} })
+  t.alike(result.seatedParts, {
+    controller: { total: 0, byTank: {} },
+    hashboard: { total: 0, byTank: {} },
+    psu: { total: 0, byTank: {} }
+  })
+})
+
 // ==================== Power Mode Tests ====================
 
 test('processPowerModeData - handles range string ts with groupRange', (t) => {
@@ -6103,11 +6140,12 @@ const PHASE_DCS_FEATURE = {
 }
 
 // Serves the DCS meter rollup and the manual consumption log for the phase tests.
-function phaseConsumptionCtx ({ meter = [], manual = [], hashrate = [], historicalLogs, onCall } = {}) {
+function phaseConsumptionCtx ({ meter = [], manual = [], auto = [], hashrate = [], historicalLogs, onCall } = {}) {
   return phaseCtx(async (key, method, payload) => {
     if (onCall) onCall(method, payload)
     if (method === 'getHistoricalLogs') return historicalLogs ? historicalLogs(payload) : manual
     if (method === 'tailLog') return payload.type === 'miner' ? hashrate : meter
+    if (method === 'getWrkExtData' && payload.type === 'consumption') return auto
     if (method === 'getWrkExtData') return [{ hashrateHistory: phaseHistorySamples() }]
     return []
   }, PHASE_DCS_FEATURE)
@@ -6230,8 +6268,8 @@ test('getConsumption - manual phase reads the logged hours and rolls them up', a
   const hourly = await getConsumption(ctx, { query: { ...query, interval: '1h' } })
   t.alike(hourly.log.map(e => e.consumptionMWh), [1.2, 0.8])
   t.alike(hourly.log.map(e => e.powerW), [1200000, 800000], 'an hour of MWh is its average power')
-  t.ok(calls.every(c => c.method === 'getHistoricalLogs'), 'no meter is read for a manual phase')
-  t.is(calls[0].payload.logType, 'consumption')
+  t.ok(calls.every(c => c.method !== 'tailLog'), 'no meter is read for a manual phase')
+  t.is(calls.find(c => c.method === 'getHistoricalLogs').payload.logType, 'consumption')
 
   const daily = await getConsumption(ctx, { query: { ...query, interval: '1d' } })
   t.is(daily.log.length, 1)
@@ -6239,6 +6277,41 @@ test('getConsumption - manual phase reads the logged hours and rolls them up', a
   t.is(daily.log[0].powerW, 1000000)
   t.is(daily.summary.totalConsumptionMWh, 2)
   t.is(daily.summary.missingHours, 0)
+})
+
+test('getConsumption - manual phase takes automatic hours where nothing was entered', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1.2, updatedAt: 5 }],
+    auto: [
+      { ts: PHASE_START, totalConsumptionMWh: 0.6, updatedAt: 9 },
+      { ts: PHASE_START + PHASE_HOUR_MS, totalConsumptionMWh: 0.7, updatedAt: 9 }
+    ]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1_5' }
+  })
+
+  t.alike(res.log.map(e => e.consumptionMWh), [1.2, 0.7], 'the entered hour wins, the other is automatic')
+  t.is(res.summary.missingHours, 0)
+})
+
+test('getConsumption - remainder phase subtracts automatic hours like entered ones', async (t) => {
+  const ctx = phaseConsumptionCtx({
+    meter: [
+      { ts: PHASE_START, by_meter_power_w: { 'site-pm': 5000000 } },
+      { ts: PHASE_START + PHASE_HOUR_MS, by_meter_power_w: { 'site-pm': 4000000 } }
+    ],
+    manual: [{ ts: PHASE_START, totalConsumptionMWh: 1.5 }],
+    auto: [{ ts: PHASE_START + PHASE_HOUR_MS, totalConsumptionMWh: 0.5 }]
+  })
+
+  const res = await getConsumption(ctx, {
+    query: { start: PHASE_START, end: PHASE_START + 2 * PHASE_HOUR_MS - 1, interval: '1h', phase: 'phase1' }
+  })
+
+  t.alike(res.log.map(e => e.consumptionMWh), [3.5, 3.5])
+  t.is(res.summary.manualMissingHours, 0)
 })
 
 test('getConsumption - remainder phase is its meter minus the manual hours', async (t) => {

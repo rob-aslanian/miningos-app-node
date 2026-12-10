@@ -26,6 +26,7 @@ const {
   exportWorkOrdersRma,
   exportWorkOrdersBulk
 } = require('../handlers/work.orders.handlers')
+const { replaceWorkOrderPart } = require('../handlers/work.order.replace.handlers')
 const { createAuthRoute, createCachedAuthRoute, rejectTimezone } = require('../lib/routeHelpers')
 const { stableJsonString } = require('../../utils')
 
@@ -113,6 +114,12 @@ module.exports = (ctx) => [
     url: ENDPOINTS.WORK_ORDER_REOPEN,
     schema: schemas.reopen,
     ...createAuthRoute(ctx, reopenWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER])
+  },
+  {
+    method: HTTP_METHODS.POST,
+    url: ENDPOINTS.WORK_ORDER_REPLACE_PART,
+    schema: schemas.replacePart,
+    ...createAuthRoute(ctx, replaceWorkOrderPart, [AUTH_PERMISSIONS.WORK_ORDER])
   },
   {
     method: HTTP_METHODS.POST,

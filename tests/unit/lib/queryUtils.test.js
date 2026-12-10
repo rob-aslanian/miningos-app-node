@@ -271,6 +271,44 @@ test('sortItems - multi-key sort', (t) => {
   t.pass()
 })
 
+test('sortItems - items tying on every sort key are ordered by id', (t) => {
+  const items = [{ id: 'm3', v: 1 }, { id: 'm1', v: 1 }, { id: 'm2', v: 1 }]
+  sortItems(items, { v: 1 })
+  t.alike(items.map(i => i.id), ['m1', 'm2', 'm3'])
+  t.pass()
+})
+
+// A paged list sorts a larger candidate set on every page (each ork is asked
+// for `offset + limit` items), so a tie group must land in the same order
+// whichever set it is sorted within — otherwise an item can be sliced into two
+// pages while another is never returned.
+test('sortItems - a tie group keeps its order as the candidate set grows', (t) => {
+  const page1 = [{ id: 'm2', v: 1 }, { id: 'm1', v: 1 }]
+  const page2 = [{ id: 'm3', v: 1 }, { id: 'm2', v: 1 }, { id: 'm1', v: 1 }]
+
+  sortItems(page1, { v: 1 })
+  sortItems(page2, { v: 1 })
+
+  t.alike(page1.map(i => i.id), ['m1', 'm2'])
+  t.alike(page2.slice(0, 2).map(i => i.id), ['m1', 'm2'])
+  t.pass()
+})
+
+test('sortItems - an explicit id sort is not overridden by the tiebreaker', (t) => {
+  const items = [{ id: 'm1' }, { id: 'm3' }, { id: 'm2' }]
+  sortItems(items, { id: -1 })
+  t.alike(items.map(i => i.id), ['m3', 'm2', 'm1'])
+  t.pass()
+})
+
+test('sortItems - tolerates items with no id', (t) => {
+  const items = [{ v: 1 }, { id: 'm1', v: 1 }]
+  sortItems(items, { v: 1 })
+  t.is(items.length, 2)
+  t.is(items[0].id, undefined)
+  t.pass()
+})
+
 // --- paginateResults ---
 
 test('paginateResults - first page', (t) => {

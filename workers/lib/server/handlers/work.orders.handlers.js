@@ -5,6 +5,8 @@ const { parseJsonQueryParam, flattenRpcResults, escapeRegex, listThingsWithCount
 const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
+  WORK_ORDER_REPAIR_TYPES,
+  WORK_ORDER_HBM_DEVICE_TYPES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
   WORK_ORDER_VALID_DEVICE_TYPES,
@@ -23,6 +25,8 @@ const {
   assertActionApplied,
   assertActionsExecuted
 } = require('../lib/work.orders')
+const { changeWorkOrderPart } = require('./work.order.part.handlers')
+const { getHbmConfig, resolveTankMove, assertPlacementsFree, seatOf, isHbmPart, isSeated, partKind } = require('../lib/hbm')
 
 async function _resolvePartByIdentifier (ctx, identifier) {
   const results = await ctx.dataProxy.requestData('listThings', {
@@ -162,6 +166,32 @@ function _buildReplacementMove (replacement, part, voter, ts) {
   }
 }
 
+function _assertHbmDeviceType (type, deviceType) {
+  if (type === WORK_ORDER_TYPES.HBM && !WORK_ORDER_HBM_DEVICE_TYPES.includes(deviceType)) {
+    throw _badRequest('ERR_INVALID_DEVICE_TYPE')
+  }
+}
+
+async function _hbmWorkOrderSeat (ctx, deviceType, part) {
+  const hbm = await getHbmConfig(ctx)
+  if (!isHbmPart(hbm, part)) throw _badRequest('ERR_WO_HBM_PART_REQUIRED')
+  if (partKind(part) !== deviceType) throw _badRequest('ERR_INVALID_DEVICE_TYPE')
+  return isSeated(hbm, part) ? seatOf(part) : null
+}
+
+function _seatTrail (tank) {
+  return tank ? { fromPos: tank.fromPos, toPos: tank.toPos } : {}
+}
+
+function _registerMove (part) {
+  const toPos = partKind(part) ? seatOf(part) : null
+  return {
+    fromLocation: null,
+    toLocation: part.info?.location ?? SPARE_PART_INITIAL_LOCATION,
+    ...(toPos !== null ? { toPos } : {})
+  }
+}
+
 async function createWorkOrder (ctx, req) {
   const { type, deviceType, deviceIdentifier } = req.body
 
@@ -171,17 +201,23 @@ async function createWorkOrder (ctx, req) {
     throw err
   }
 
+  _assertHbmDeviceType(type, deviceType)
+
   const voter = req._info.user.metadata.email
   const woId = randomUUID()
   const { info: extraInfo, ...body } = req.body
   const info = { ...body, ...extraInfo, createdBy: voter, createdAt: Date.now() }
 
-  if (type === WORK_ORDER_TYPES.MICROBT_MINER || type === WORK_ORDER_TYPES.MICROBT_NON_MINER) {
+  if (WORK_ORDER_REPAIR_TYPES.includes(type)) {
     const part = await _resolvePartByIdentifier(ctx, deviceIdentifier)
     if (!part) {
       const err = new Error('ERR_PART_NOT_FOUND')
       err.statusCode = 400
       throw err
+    }
+    if (type === WORK_ORDER_TYPES.HBM) {
+      const devicePos = await _hbmWorkOrderSeat(ctx, deviceType, part)
+      if (devicePos !== null) info.devicePos = devicePos
     }
     if (part.code) info.deviceCode = part.code
     info.partsMoves = [{
@@ -209,8 +245,7 @@ async function createWorkOrder (ctx, req) {
     info.partsMoves = [{
       partId: part.id,
       partCode: part.code,
-      fromLocation: null,
-      toLocation: SPARE_PART_INITIAL_LOCATION,
+      ..._registerMove(part),
       role: 'register',
       ts: Date.now(),
       user: voter
@@ -222,7 +257,11 @@ async function createWorkOrder (ctx, req) {
       err.statusCode = 400
       throw err
     }
+    const hbm = await getHbmConfig(ctx)
+    const tank = resolveTankMove(hbm, part, info.location, info.pos, info.deviceStatus)
     const placement = info.location != null ? _minerPlacementInfo(deviceType, info.location, info) : {}
+    if (tank?.entersTank) await assertPlacementsFree(ctx, hbm, [{ part, pos: tank.toPos }])
+    const toStatus = tank ? tank.status : (info.deviceStatus ?? null)
     const replacement = info.replacementIdentifier
       ? await _resolveReplacement(ctx, {
         type,
@@ -242,7 +281,7 @@ async function createWorkOrder (ctx, req) {
       fromLocation: part.info?.location ?? null,
       toLocation: info.location ?? null,
       fromStatus: part.info?.status ?? null,
-      toStatus: info.deviceStatus ?? null,
+      toStatus,
       ...(deviceType === 'miner'
         ? {
             fromContainer: part.info?.container ?? null,
@@ -250,7 +289,7 @@ async function createWorkOrder (ctx, req) {
             toContainer: placement.container ?? null,
             toPos: placement.pos ?? null
           }
-        : {}),
+        : _seatTrail(tank)),
       role: 'move',
       ts,
       user: voter
@@ -263,8 +302,9 @@ async function createWorkOrder (ctx, req) {
         info: {
           location: info.location,
           workOrderId: woId,
-          ...(info.deviceStatus ? { status: info.deviceStatus } : {}),
-          ...placement
+          ...(toStatus ? { status: toStatus } : {}),
+          ...placement,
+          ...tank?.info
         }
       }, part.rack, { elevateRackWrite: part.type })
       assertActionApplied(partResults, 'ERR_PART_MOVE_PUSH_FAILED')
@@ -295,7 +335,7 @@ async function createWorkOrder (ctx, req) {
   return submitWorkOrderAction(ctx, req, 'registerThing', { id: woId, info })
 }
 
-function _buildPartsMove (type, part, device, info, voter, ts, placement = {}) {
+function _buildPartsMove (type, part, device, info, voter, ts, placement = {}, tank = null) {
   const base = {
     partId: part.id,
     partCode: part.code,
@@ -305,11 +345,11 @@ function _buildPartsMove (type, part, device, info, voter, ts, placement = {}) {
     ts,
     user: voter
   }
-  if (type === WORK_ORDER_TYPES.MICROBT_MINER || type === WORK_ORDER_TYPES.MICROBT_NON_MINER) {
+  if (WORK_ORDER_REPAIR_TYPES.includes(type)) {
     return { ...base, role: 'diagnosis' }
   }
   if (type === WORK_ORDER_TYPES.REGISTER) {
-    return { ...base, role: 'register', fromLocation: null, toLocation: SPARE_PART_INITIAL_LOCATION }
+    return { ...base, role: 'register', ..._registerMove(part) }
   }
   if (type === WORK_ORDER_TYPES.MOVE) {
     return {
@@ -318,7 +358,7 @@ function _buildPartsMove (type, part, device, info, voter, ts, placement = {}) {
       fromLocation: part.info?.location ?? null,
       toLocation: info.location ?? null,
       fromStatus: part.info?.status ?? null,
-      toStatus: info.deviceStatus ?? null,
+      toStatus: tank ? tank.status : (info.deviceStatus ?? null),
       ...(device.deviceType === 'miner'
         ? {
             fromContainer: part.info?.container ?? null,
@@ -326,7 +366,7 @@ function _buildPartsMove (type, part, device, info, voter, ts, placement = {}) {
             toContainer: placement.container ?? null,
             toPos: placement.pos ?? null
           }
-        : {})
+        : _seatTrail(tank))
     }
   }
   return null
@@ -342,6 +382,11 @@ async function createWorkOrdersBatch (ctx, req) {
       err.statusCode = 400
       throw err
     }
+  }
+
+  if (type === WORK_ORDER_TYPES.HBM) {
+    if (devices.length !== 1) throw _badRequest('ERR_WO_HBM_SINGLE_PART_ONLY')
+    _assertHbmDeviceType(type, devices[0].deviceType)
   }
 
   const voter = req._info.user.metadata.email
@@ -395,6 +440,11 @@ async function createWorkOrdersBatch (ctx, req) {
   const deviceCode = minerToRepair?.code ?? resolved[0]?.part.code
   if (deviceCode) info.deviceCode = deviceCode
 
+  if (type === WORK_ORDER_TYPES.HBM) {
+    const devicePos = await _hbmWorkOrderSeat(ctx, devices[0].deviceType, resolved[0].part)
+    if (devicePos !== null) info.devicePos = devicePos
+  }
+
   const movingIds = new Set(resolved.map(r => r.part.id))
   const usedIds = new Set()
   for (const entry of resolved) {
@@ -410,12 +460,23 @@ async function createWorkOrdersBatch (ctx, req) {
     })
   }
 
+  const isMove = type === WORK_ORDER_TYPES.MOVE && info.location != null
+  if (isMove) {
+    const hbm = await getHbmConfig(ctx)
+    for (const entry of resolved) {
+      entry.tank = resolveTankMove(hbm, entry.part, info.location, entry.device.pos, info.deviceStatus)
+      entry.placement = _minerPlacementInfo(entry.device.deviceType, info.location, entry.device)
+    }
+    const placements = resolved
+      .filter(entry => entry.tank?.entersTank)
+      .map(entry => ({ part: entry.part, pos: entry.tank.toPos }))
+    if (placements.length) await assertPlacementsFree(ctx, hbm, placements)
+  }
+
   const partsMoves = []
-  for (const { device, part, replacement } of resolved) {
-    const placement = type === WORK_ORDER_TYPES.MOVE && info.location != null
-      ? _minerPlacementInfo(device.deviceType, info.location, device)
-      : {}
-    const move = _buildPartsMove(type, part, device, info, voter, ts, placement)
+  for (const { device, part, replacement, tank = null, placement = {} } of resolved) {
+    const toStatus = tank ? tank.status : info.deviceStatus
+    const move = _buildPartsMove(type, part, device, info, voter, ts, placement, tank)
     if (move) partsMoves.push(move)
     // Move WOs auto-close, so relocate each part here or it never happens.
     // The part rack rejects a location change that omits workOrderId (ERR_PART_MOVE_REQUIRES_WO).
@@ -425,8 +486,9 @@ async function createWorkOrdersBatch (ctx, req) {
         info: {
           location: info.location,
           workOrderId: woId,
-          ...(info.deviceStatus ? { status: info.deviceStatus } : {}),
-          ...placement
+          ...(toStatus ? { status: toStatus } : {}),
+          ...placement,
+          ...tank?.info
         }
       }, part.rack, { elevateRackWrite: part.type })
       assertActionApplied(partResults, 'ERR_PART_MOVE_PUSH_FAILED')
@@ -596,6 +658,8 @@ async function updateWorkOrder (ctx, req) {
   await _assertUnlocked(ctx, req.params.id)
   const { info: extraInfo, ...body } = req.body
   const info = { ...body, ...extraInfo }
+  const changed = await changeWorkOrderPart(ctx, req, info)
+  if (changed) return changed
   const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
   const failed = (results || []).some(r => r?.errors?.length)
   if (!failed) await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)

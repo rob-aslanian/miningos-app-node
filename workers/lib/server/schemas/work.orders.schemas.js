@@ -1,6 +1,6 @@
 'use strict'
 
-const { WORK_ORDER_TYPES } = require('../../constants')
+const { WORK_ORDER_TYPES, WORK_ORDER_REPAIR_TYPES } = require('../../constants')
 
 const types = { type: 'integer', enum: Object.values(WORK_ORDER_TYPES) }
 
@@ -41,7 +41,7 @@ const create = {
         }
       }
     },
-    if: { properties: { type: { enum: [WORK_ORDER_TYPES.MICROBT_MINER, WORK_ORDER_TYPES.MICROBT_NON_MINER] } } },
+    if: { properties: { type: { enum: WORK_ORDER_REPAIR_TYPES } } },
     then: { required: ['issue'] }
   }
 }
@@ -89,7 +89,7 @@ const createBatch = {
         }
       }
     },
-    if: { properties: { type: { enum: [WORK_ORDER_TYPES.MICROBT_MINER, WORK_ORDER_TYPES.MICROBT_NON_MINER] } } },
+    if: { properties: { type: { enum: WORK_ORDER_REPAIR_TYPES } } },
     then: { required: ['issue'] }
   }
 }
@@ -204,6 +204,21 @@ const reopen = {
   }
 }
 
+const replacePart = {
+  params: byId.params,
+  body: {
+    type: 'object',
+    required: ['replacementPartId', 'toLocation'],
+    additionalProperties: false,
+    properties: {
+      replacementPartId: { type: 'string', minLength: 1, maxLength: 200 },
+      toLocation: { type: 'string', minLength: 1, maxLength: 200 },
+      reason: { type: 'string', minLength: 1, maxLength: 2000 },
+      status: { type: 'string', minLength: 1, maxLength: 100 }
+    }
+  }
+}
+
 const assign = {
   params: byId.params,
   body: {
@@ -280,4 +295,4 @@ const exportBulk = {
   querystring: idsQuerystring(8000)
 }
 
-module.exports = { create, createBatch, list, byId, update, close, cancel, reopen, assign, lock, audit, log, notesAppend, notesList, export: exportRoute, exportRma, exportBulk }
+module.exports = { create, createBatch, list, byId, update, close, cancel, reopen, replacePart, assign, lock, audit, log, notesAppend, notesList, export: exportRoute, exportRma, exportBulk }

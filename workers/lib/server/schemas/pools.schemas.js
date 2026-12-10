@@ -1,13 +1,18 @@
 'use strict'
 
+const { POOL_MAX_LIMIT } = require('../../constants')
+
 const schemas = {
   query: {
     pools: {
       type: 'object',
       properties: {
         query: { type: 'string' },
+        search: { type: 'string', maxLength: 200 },
         sort: { type: 'string' },
         fields: { type: 'string' },
+        offset: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: POOL_MAX_LIMIT },
         overwriteCache: { type: 'boolean' }
       }
     },

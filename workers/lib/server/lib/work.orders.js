@@ -5,6 +5,7 @@ const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_ACTION_WAIT_ATTEMPTS,
   WORK_ORDER_ACTION_WAIT_MS,
+  RACK_VALIDATION_ERRORS,
   AUTH_PERMISSIONS
 } = require('../../constants')
 const { flattenRpcResults } = require('../../utils')
@@ -93,13 +94,16 @@ async function submitWorkOrderAction (ctx, req, action, paramObj, rackId, opts =
   return results
 }
 
+function _rackFailure (errCode, errors) {
+  const validation = RACK_VALIDATION_ERRORS.find(code => errors.some(e => String(e).includes(code)))
+  const err = new Error(validation || `${errCode}:${errors.join(',')}`)
+  err.statusCode = validation ? 400 : 409
+  return err
+}
+
 function assertActionApplied (results, errCode) {
   const errors = (results || []).flatMap(r => r?.errors || [])
-  if (errors.length) {
-    const err = new Error(`${errCode}:${errors.join(',')}`)
-    err.statusCode = 409
-    throw err
-  }
+  if (errors.length) throw _rackFailure(errCode, errors)
 }
 
 async function _loadActions (ctx, ids) {
@@ -108,25 +112,52 @@ async function _loadActions (ctx, ids) {
   })
 }
 
-async function assertActionsExecuted (ctx, req, errCode, actionIds = null) {
+async function assertActionsExecuted (ctx, req, errCode, actionIds = null, { strict = false } = {}) {
   const ids = actionIds || req._woActionIds || []
-  if (!ids.length) return
+  if (!ids.length && !strict) return
 
-  for (let attempt = 0; attempt < WORK_ORDER_ACTION_WAIT_ATTEMPTS; attempt++) {
+  for (let attempt = 0; ids.length && attempt < WORK_ORDER_ACTION_WAIT_ATTEMPTS; attempt++) {
     const entries = await _loadActions(ctx, ids)
-    if (!entries.length) return
+    if (!entries.length && !strict) return
 
     const done = entries.filter(e => e?.type === 'done')
-    if (done.length === entries.length) {
+    if (entries.length && done.length === entries.length) {
       const errors = done.flatMap(e => Object.values(e.action?.targets || {})
         .flatMap(target => (target.calls || []).map(call => call.error).filter(Boolean)))
       if (!errors.length) return
-      const err = new Error(`${errCode}:${errors.join(',')}`)
-      err.statusCode = 409
-      throw err
+      throw _rackFailure(errCode, errors)
     }
 
     await sleep(WORK_ORDER_ACTION_WAIT_MS)
+  }
+
+  if (strict) {
+    const err = new Error(`${errCode}:ERR_ACTION_NOT_CONFIRMED`)
+    err.statusCode = 409
+    throw err
+  }
+}
+
+async function updateThingConfirmed (ctx, req, thing, info, errCode) {
+  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: thing.id, info }, thing.rack, { elevateRackWrite: thing.type })
+  assertActionApplied(results, errCode)
+  const ids = results.map(r => r?.id).filter(id => id !== null && id !== undefined)
+  await assertActionsExecuted(ctx, req, errCode, ids, { strict: true })
+  return results
+}
+
+async function withWorkOrderBusy (ctx, woId, errCode, run) {
+  const busy = ctx._woBusy || (ctx._woBusy = new Set())
+  if (busy.has(woId)) {
+    const err = new Error(errCode)
+    err.statusCode = 409
+    throw err
+  }
+  busy.add(woId)
+  try {
+    return await run()
+  } finally {
+    busy.delete(woId)
   }
 }
 
@@ -137,5 +168,7 @@ module.exports = {
   withLockFields,
   submitWorkOrderAction,
   assertActionApplied,
-  assertActionsExecuted
+  assertActionsExecuted,
+  updateThingConfirmed,
+  withWorkOrderBusy
 }

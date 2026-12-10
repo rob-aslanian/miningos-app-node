@@ -530,7 +530,7 @@ test('files: an upload fails when the files write is refused', async (t) => {
     file: async () => mockFile('text/plain', 'AAAA')
   }).catch(e => e)
 
-  t.is(err.message, 'ERR_WO_FILE_ATTACH_FAILED:ERR_WO_LOCKED')
-  t.is(err.statusCode, 409)
+  t.is(err.message, 'ERR_WO_LOCKED', 'a rack lock refusal surfaces as the validation code')
+  t.is(err.statusCode, 400)
   t.is(ctx._workOrderFilesTurns.size, 0, 'a failed turn does not hold up the next one')
 })

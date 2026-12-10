@@ -3,8 +3,11 @@
 const test = require('brittle')
 const {
   getWorkOrderRackId,
-  submitWorkOrderAction
+  submitWorkOrderAction,
+  assertActionApplied,
+  assertActionsExecuted
 } = require('../../../workers/lib/server/lib/work.orders')
+const { RACK_VALIDATION_ERRORS } = require('../../../workers/lib/constants')
 
 const RACK_ID = 'inventory-work_order-rack-x'
 
@@ -186,4 +189,126 @@ test('loadWorkOrder - looks the WO up by id and type', async (t) => {
   const ctx = { dataProxy: { requestData: async (_m, p) => { query = p.query; return [[{ id: 'wo-1' }]] } } }
   t.alike(await loadWorkOrder(ctx, 'wo-1'), { id: 'wo-1' })
   t.alike(query, { id: 'wo-1', type: 'inventory-work_order' })
+})
+
+function thrown (fn) {
+  try {
+    fn()
+  } catch (err) {
+    return err
+  }
+  return null
+}
+
+test('assertActionApplied - passes when no result carries an error', (t) => {
+  t.is(thrown(() => assertActionApplied([{ id: 1, errors: [] }, { id: 2 }], 'ERR_X')), null)
+  t.is(thrown(() => assertActionApplied(undefined, 'ERR_X')), null)
+})
+
+test('assertActionApplied - keeps the wrapped 409 for an unrecognised rack error', (t) => {
+  const err = thrown(() => assertActionApplied([{ id: null, errors: ['ERR_ORK_ACTION_CALLS_EMPTY'] }], 'ERR_PART_MOVE_PUSH_FAILED'))
+  t.is(err.message, 'ERR_PART_MOVE_PUSH_FAILED:ERR_ORK_ACTION_CALLS_EMPTY')
+  t.is(err.statusCode, 409)
+})
+
+test('assertActionApplied - returns every rack validation code as a 400 with the code intact', (t) => {
+  for (const code of RACK_VALIDATION_ERRORS) {
+    const err = thrown(() => assertActionApplied([{ id: null, errors: [`[HRPC_ERR]=${code}`] }], 'ERR_PART_MOVE_PUSH_FAILED'))
+    t.is(err.message, code)
+    t.is(err.statusCode, 400)
+  }
+})
+
+const actionsCtx = (entries) => ({
+  dataProxy: {
+    requestData: async (method, payload, handler) => {
+      const arr = []
+      if (method === 'getActionsBatch') handler(entries, arr)
+      return arr
+    }
+  }
+})
+
+const doneWith = (error) => ({
+  type: 'done',
+  action: { targets: { 'rack-1': { calls: [{ id: 'part-1', ...(error ? { error } : {}) }] } } }
+})
+
+test('assertActionsExecuted - returns a rack validation code recorded on the executed action as a 400', async (t) => {
+  const ctx = actionsCtx([doneWith('[HRPC_ERR]=ERR_PART_POS_OCCUPIED')])
+  try {
+    await assertActionsExecuted(ctx, { _woActionIds: [7] }, 'ERR_WO_DEVICE_UPDATE_FAILED')
+    t.fail('expected a rejection')
+  } catch (err) {
+    t.is(err.message, 'ERR_PART_POS_OCCUPIED')
+    t.is(err.statusCode, 400)
+  }
+})
+
+test('assertActionsExecuted - keeps the wrapped 409 for other rack errors and passes a clean action', async (t) => {
+  try {
+    await assertActionsExecuted(actionsCtx([doneWith('[HRPC_ERR]=ERR_SUBNET_NOT_FOUND')]), { _woActionIds: [7] }, 'ERR_WO_DEVICE_UPDATE_FAILED')
+    t.fail('expected a rejection')
+  } catch (err) {
+    t.is(err.message, 'ERR_WO_DEVICE_UPDATE_FAILED:[HRPC_ERR]=ERR_SUBNET_NOT_FOUND')
+    t.is(err.statusCode, 409)
+  }
+  await assertActionsExecuted(actionsCtx([doneWith()]), { _woActionIds: [7] }, 'ERR_WO_DEVICE_UPDATE_FAILED')
+  t.pass('a clean action resolves')
+})
+
+function loadWithFastPolling () {
+  const constants = require('../../../workers/lib/constants')
+  const libPath = require.resolve('../../../workers/lib/server/lib/work.orders')
+  const waitMs = constants.WORK_ORDER_ACTION_WAIT_MS
+  const cached = require.cache[libPath]
+  constants.WORK_ORDER_ACTION_WAIT_MS = 1
+  delete require.cache[libPath]
+  try {
+    return require(libPath)
+  } finally {
+    constants.WORK_ORDER_ACTION_WAIT_MS = waitMs
+    require.cache[libPath] = cached
+  }
+}
+
+test('assertActionsExecuted - strict treats an action the ork never confirms as failed', async (t) => {
+  const fast = loadWithFastPolling()
+  const pending = [{ type: 'voting', action: {} }]
+  for (const entries of [[], pending]) {
+    try {
+      await fast.assertActionsExecuted(actionsCtx(entries), {}, 'ERR_X', [7], { strict: true })
+      t.fail('expected a rejection')
+    } catch (err) {
+      t.is(err.message, 'ERR_X:ERR_ACTION_NOT_CONFIRMED')
+      t.is(err.statusCode, 409)
+    }
+  }
+  try {
+    await fast.assertActionsExecuted(actionsCtx([doneWith()]), {}, 'ERR_X', [], { strict: true })
+    t.fail('expected a rejection')
+  } catch (err) {
+    t.is(err.message, 'ERR_X:ERR_ACTION_NOT_CONFIRMED', 'no action id means nothing can be confirmed')
+  }
+})
+
+test('assertActionsExecuted - strict passes a confirmed clean action and reports a rack error', async (t) => {
+  const fast = loadWithFastPolling()
+  await fast.assertActionsExecuted(actionsCtx([doneWith()]), {}, 'ERR_X', [7], { strict: true })
+  try {
+    await fast.assertActionsExecuted(actionsCtx([doneWith('[HRPC_ERR]=ERR_PART_POS_OCCUPIED')]), {}, 'ERR_X', [7], { strict: true })
+    t.fail('expected a rejection')
+  } catch (err) {
+    t.is(err.message, 'ERR_PART_POS_OCCUPIED')
+    t.is(err.statusCode, 400)
+  }
+})
+
+test('assertActionsExecuted - without strict an unconfirmed action is still let through', async (t) => {
+  const fast = loadWithFastPolling()
+  await fast.assertActionsExecuted(actionsCtx([]), {}, 'ERR_X', [7])
+  await fast.assertActionsExecuted(actionsCtx([{ type: 'voting', action: {} }]), {}, 'ERR_X', [7])
+  await fast.assertActionsExecuted(actionsCtx([doneWith('boom')]), {}, 'ERR_X', [])
+  await fast.assertActionsExecuted(actionsCtx([doneWith('boom')]), { _woActionIds: [] }, 'ERR_X')
+  t.pass('legacy callers keep their behaviour')
 })

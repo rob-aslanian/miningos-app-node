@@ -173,7 +173,15 @@ function flattenOrkResults (orkResults) {
 
 /**
  * Sorts items by a sort specification using internal dot-path fields.
- * Handles multi-key sorting. Null/undefined values sort last.
+ * Handles multi-key sorting. Null/undefined values sort last. Items that tie
+ * on every sort key are ordered by `id`, so the result is a total order.
+ *
+ * The tiebreaker is what makes pagination safe. A paged list asks each ork for
+ * `offset + limit` items and sorts the merged result, so every page sorts a
+ * *larger* candidate set than the one before it. Without a tiebreaker the
+ * members of a tie group are left in whatever order they were merged in, which
+ * differs between those sets — so the same item can be sliced into two
+ * different pages while another is never returned at all.
  *
  * @param {Array} items - Items to sort
  * @param {Object} sort - Sort spec: { 'internal.path': 1 or -1 }
@@ -183,6 +191,7 @@ function sortItems (items, sort) {
   if (!sort || typeof sort !== 'object' || Object.keys(sort).length === 0) return items
 
   const sortEntries = Object.entries(sort)
+  const sortsById = sortEntries.some(([field]) => field === 'id')
 
   return items.sort((a, b) => {
     for (const [field, direction] of sortEntries) {
@@ -196,6 +205,15 @@ function sortItems (items, sort) {
       if (aVal < bVal) return -direction
       if (aVal > bVal) return direction
     }
+
+    // Already a total order, so there is nothing left to break.
+    if (sortsById) return 0
+
+    const aId = a?.id == null ? '' : String(a.id)
+    const bId = b?.id == null ? '' : String(b.id)
+
+    if (aId < bId) return -1
+    if (aId > bId) return 1
     return 0
   })
 }
