@@ -9,7 +9,7 @@ const {
   WORK_ORDER_REPAIR_BATCH_SUFFIX
 } = require('../../constants')
 const { detectPayloadFormat, peekFirstChunk, prependChunk } = require('../lib/payloadFormat')
-const { assertWorkOrderUnlocked } = require('../lib/work.orders')
+const { assertWorkOrderUnlocked, getWorkOrderRackId } = require('../lib/work.orders')
 
 const THING_WRITE_ACTIONS = new Set(['registerThing', 'updateThing'])
 const LOCK_FIELD_ACTIONS = new Set(['updateThing'])
@@ -20,13 +20,28 @@ const _writeParams = (actions, names) => actions
   .flatMap(a => a.params)
   .filter(p => p && typeof p === 'object')
 
+const _isLockOnlyUpdate = (p) => Object.hasOwn(p.info || {}, 'locked') &&
+  Object.keys(p.info).every(k => WO_LOCK_FIELDS.includes(k))
+
+// A site without the inventory workers has no WO rack, and so no WO to check.
+async function _workOrderRackIdOrNull (ctx) {
+  try {
+    return await getWorkOrderRackId(ctx)
+  } catch (err) {
+    if (err.message === 'ERR_WORK_ORDER_RACK_NOT_FOUND') return null
+    throw err
+  }
+}
+
 // The WO rack has no notion of roles, so who may flip a lock is decided here:
 // only work_order_lock holders may send the lock fields in an updateThing, on
 // any rack. A registerThing needs no such check, since the WO rack creates
 // every WO unlocked whatever the caller sends. Part racks know nothing of the
 // lock either, so a part registered or updated on behalf of a locked WO is
 // refused here too. Such a write names its WO in workOrderId; the UI's repair
-// batches also carry it as the batch UID.
+// batches also carry it as the batch UID. An update of the WO itself names it
+// in id on the WO rack; a lock-only update is left to the rack, since it is
+// the one write a locked WO takes (as an unlock).
 async function _assertWorkOrderLockRules (ctx, req, actions, repairWorkOrderId = null) {
   const params = _writeParams(actions, THING_WRITE_ACTIONS)
   const updates = _writeParams(actions, LOCK_FIELD_ACTIONS)
@@ -41,6 +56,9 @@ async function _assertWorkOrderLockRules (ctx, req, actions, repairWorkOrderId =
   }
 
   const woIds = new Set(params.flatMap(p => [p.workOrderId, p.info?.workOrderId]))
+  const woUpdates = updates.filter(p => p.id && !_isLockOnlyUpdate(p))
+  const woRackId = woUpdates.length ? await _workOrderRackIdOrNull(ctx) : null
+  for (const p of woUpdates) if (p.rackId === woRackId) woIds.add(p.id)
   if (repairWorkOrderId) woIds.add(repairWorkOrderId)
   const ids = [...woIds].filter(id => typeof id === 'string' && id)
   if (!ids.length) return

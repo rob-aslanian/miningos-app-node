@@ -2,6 +2,7 @@
 
 const test = require('brittle')
 const { exportRoute } = require('../../../workers/lib/server/handlers/export.handlers')
+const { createMockRouteCache } = require('../helpers/mockHelpers')
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -46,6 +47,7 @@ function makeMockReq (query = {}) {
 
 function makeMockCtx (requestDataMap) {
   return {
+    ...createMockRouteCache(),
     noAuth: false,
     authLib: {
       tokenHasPerms: async () => true

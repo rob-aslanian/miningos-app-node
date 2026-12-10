@@ -27,6 +27,7 @@ const {
   assertActionsExecuted
 } = require('../lib/work.orders')
 const { changeWorkOrderPart } = require('./work.order.part.handlers')
+const { clearRepairDashboardCache } = require('../lib/repair.dashboard')
 const { getHbmConfig, resolveTankMove, assertPlacementsFree, seatOf, isHbmPart, isSeated, partKind } = require('../lib/hbm')
 
 async function _resolvePartByIdentifier (ctx, identifier) {
@@ -661,7 +662,7 @@ async function _submitWorkOrderUpdateConfirmed (ctx, req, info, errCode) {
   const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
   assertActionApplied(results, errCode)
   const ids = results.map(r => r?.id).filter(id => id !== null && id !== undefined)
-  await assertActionsExecuted(ctx, req, errCode, ids)
+  await assertActionsExecuted(ctx, req, errCode, ids, { strict: true })
   return results
 }
 
@@ -672,14 +673,14 @@ async function updateWorkOrder (ctx, req) {
   const changed = await changeWorkOrderPart(ctx, req, info)
   if (changed) return changed
   // confirmedIssues may be set on a closed WO, where the rack can refuse it.
-  if (info.confirmedIssues !== undefined) {
-    const results = await _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_UPDATE_FAILED')
+  const confirmed = info.confirmedIssues !== undefined
+  const results = confirmed
+    ? await _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_UPDATE_FAILED')
+    : await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
+  clearRepairDashboardCache(ctx)
+  if (confirmed || !(results || []).some(r => r?.errors?.length)) {
     await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)
-    return results
   }
-  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
-  const failed = (results || []).some(r => r?.errors?.length)
-  if (!failed) await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)
   return results
 }
 
@@ -688,7 +689,9 @@ async function closeWorkOrder (ctx, req) {
   await _assertUnlocked(ctx, req.params.id)
   const info = { status: 'closed' }
   if (req.body?.finalResult) info.finalResult = req.body.finalResult
-  return _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_CLOSE_FAILED')
+  const results = await _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_CLOSE_FAILED')
+  clearRepairDashboardCache(ctx)
+  return results
 }
 
 async function cancelWorkOrder (ctx, req) {
@@ -703,7 +706,9 @@ async function reopenWorkOrder (ctx, req) {
   // The rack clears closedAt.
   const info = { status: 'open' }
   if (req.body?.reason) info.reopenReason = req.body.reason
-  return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
+  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
+  clearRepairDashboardCache(ctx)
+  return results
 }
 
 async function assignWorkOrder (ctx, req) {
@@ -715,7 +720,8 @@ async function assignWorkOrder (ctx, req) {
 }
 
 // The rack only accepts lock and unlock as an update carrying info.locked
-// alone, and stamps lockedBy / lockedAt itself from the voter.
+// alone, and stamps lockedBy / lockedAt itself from the voter. Waiting for
+// the outcome lets the loser of two concurrent locks see the rack's refusal.
 async function _setWorkOrderLock (ctx, req, locked) {
   const wo = await loadWorkOrder(ctx, req.params.id)
   if (!wo) {
@@ -724,7 +730,7 @@ async function _setWorkOrderLock (ctx, req, locked) {
     throw err
   }
   if (locked) assertWorkOrderUnlocked(wo)
-  return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info: { locked } })
+  return _submitWorkOrderUpdateConfirmed(ctx, req, { locked }, locked ? 'ERR_WO_LOCK_FAILED' : 'ERR_WO_UNLOCK_FAILED')
 }
 
 async function lockWorkOrder (ctx, req) {

@@ -1161,7 +1161,7 @@ test('cancelActionsBatch - handles errors', async (t) => {
   t.pass()
 })
 
-function lockActionsCtx ({ wos = [], canLock = false } = {}) {
+function lockActionsCtx ({ wos = [], canLock = false, woRack = 'wo-rack' } = {}) {
   const calls = []
   const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'key1' }], async (_key, method, payload) => {
     calls.push({ method, payload })
@@ -1169,6 +1169,7 @@ function lockActionsCtx ({ wos = [], canLock = false } = {}) {
       const ids = payload.query?.id?.$in || []
       return wos.filter(w => ids.includes(w.id))
     }
+    if (method === 'listRacks') return woRack ? [{ id: woRack }] : []
     return { id: 'new-action' }
   })
   ctx.authLib = {
@@ -1258,6 +1259,38 @@ test('pushAction - leaves lock fields on a registerThing to the rack', async (t)
     params: [{ rackId: 'wo-rack', info: { locked: false } }]
   }))
   t.is(pushed().length, 1, 'no work_order_lock needed; the WO rack creates WOs unlocked')
+})
+
+test('pushAction - refuses an update of a locked WO itself, except a lock-only unlock', async (t) => {
+  const update = (info) => lockReq({ query: { rack: 'wo-rack' }, action: 'updateThing', params: [{ rackId: 'wo-rack', id: 'wo-1', info }] })
+
+  for (const info of [{ issue: 'x' }, { status: 'closed' }, { locked: false, issue: 'x' }]) {
+    const { ctx, pushed } = lockActionsCtx({ canLock: true, wos: [LOCKED] })
+    const err = await pushAction(ctx, update(info)).catch(e => e)
+    t.is(err?.message, 'ERR_WO_LOCKED', JSON.stringify(info))
+    t.is(err?.statusCode, 400)
+    t.is(pushed().length, 0)
+  }
+
+  const unlock = lockActionsCtx({ canLock: true, wos: [LOCKED] })
+  await pushAction(unlock.ctx, update({ locked: false }))
+  t.is(unlock.lookups().length, 0, 'a lock-only update is left to the rack')
+  t.is(unlock.pushed().length, 1)
+
+  const open = lockActionsCtx({ wos: [UNLOCKED] })
+  await pushAction(open.ctx, lockReq({ query: { rack: 'wo-rack' }, action: 'updateThing', params: [{ rackId: 'wo-rack', id: 'wo-2', info: { issue: 'x' } }] }))
+  t.is(open.pushed().length, 1, 'an unlocked WO takes the update')
+})
+
+test('pushAction - an update on another rack, or with no WO rack deployed, looks up no WO', async (t) => {
+  const other = lockActionsCtx({ wos: [LOCKED] })
+  await pushAction(other.ctx, lockReq({ query: { rack: 'miner-rack' }, action: 'updateThing', params: [{ rackId: 'miner-rack', id: 'wo-1', info: { comment: 'x' } }] }))
+  t.is(other.lookups().length, 0)
+  t.is(other.pushed().length, 1)
+
+  const noInventory = lockActionsCtx({ woRack: null })
+  await pushAction(noInventory.ctx, lockReq({ query: { rack: 'miner-rack' }, action: 'updateThing', params: [{ rackId: 'miner-rack', id: 'm-1', info: { comment: 'x' } }] }))
+  t.is(noInventory.pushed().length, 1, 'a site without the WO rack still takes generic updates')
 })
 
 test('pushAction - skips the WO lookup for writes that name no WO and for other actions', async (t) => {

@@ -2,7 +2,7 @@
 
 const test = require('brittle')
 const handlers = require('../../../workers/lib/server/handlers/work.order.files.handlers')
-const { createMockCtxWithOrks } = require('../helpers/mockHelpers')
+const { createMockCtxWithOrks, requireWithFastActionPolling } = require('../helpers/mockHelpers')
 
 const RACK = 'inventory-work_order-rack-x'
 const OPEN_WO = {
@@ -60,7 +60,7 @@ function archive (head, bytes) {
 // (1-based) to the error the rack throws on that call. An updateThing push is
 // applied to the WO, as the instant action is, unless pushResult overrides
 // its answer; setWo swaps the WO a later read returns.
-function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], storeFails = {}, blob, onStore = () => {}, pushResult } = {}) {
+function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], storeFails = {}, blob, onStore = () => {}, pushResult, confirms = true } = {}) {
   const pushed = []
   const fileCalls = []
   const uploads = new Map()
@@ -103,6 +103,7 @@ function buildCtx ({ wo = OPEN_WO, conf = {}, orks = [{ rpcPublicKey: 'k' }], st
       if (wo && params.action === 'updateThing') wo = { ...wo, info: { ...wo.info, ...params.params[0].info } }
       return { id: 'act-1', errors: [] }
     }
+    if (method === 'getActionsBatch') return confirms ? params.ids.map(() => ({ type: 'done', action: { targets: {} } })) : []
     return null
   }
   const ctx = createMockCtxWithOrks(orks, handler)
@@ -250,6 +251,15 @@ test('handlers: deleteWorkOrderFile removes blob + strips metadata', async (t) =
   const removeCall = fileCalls.find(c => c.method === 'removeFile')
   t.is(removeCall.params.workOrderId, 'wo-1', 'scopes the rack call to the owning WO')
   t.is(removeCall.params.fileId, 'f-1', 'passes fileId, not a raw blobRef')
+})
+
+test('handlers: a files write the ork never reports is a 409, not a silent success', async (t) => {
+  const fast = requireWithFastActionPolling('../../../workers/lib/server/handlers/work.order.files.handlers')
+  const wo = { id: 'wo-1', info: { status: 'open', files: [{ id: 'f-1', blobRef: 'ref' }] } }
+  const { ctx } = buildCtx({ wo, confirms: false })
+  const err = await fast.deleteWorkOrderFile(ctx, { ...userMeta(), params: { id: 'wo-1', fileId: 'f-1' } }).catch(e => e)
+  t.ok(err?.message.endsWith(':ERR_ACTION_NOT_CONFIRMED'), err?.message)
+  t.is(err?.statusCode, 409)
 })
 
 test('handlers: deleteWorkOrderFile blocked on closed WO', async (t) => {

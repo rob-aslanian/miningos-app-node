@@ -180,7 +180,14 @@ async function loadWorkOrderFile (ctx, file, { rackId, workOrderId }) {
     let offset = first.length
     yield first
     while (offset < file.size) {
-      const buf = await _loadRange(ctx, base, offset)
+      let buf
+      try {
+        buf = await _loadRange(ctx, base, offset)
+      } catch (err) {
+        // Headers are already sent, so the client only sees a short body.
+        console.error(new Date().toISOString(), 'ERR_WO_FILE_DOWNLOAD_TRUNCATED', workOrderId, file.id, offset, file.size, err.message)
+        throw err
+      }
       offset += buf.length
       yield buf
     }

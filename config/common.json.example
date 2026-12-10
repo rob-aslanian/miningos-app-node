@@ -30,7 +30,8 @@
     "/auth/actions/batch": "10s",
     "/auth/actions/:type/:id": "10s",
     "/auth/energy/consumption": "10s",
-    "/auth/global/data": "15s"
+    "/auth/global/data": "15s",
+    "/auth/work-orders/repair-dashboard": "8s"
   },
   "featureConfig": {
     "comments": true,

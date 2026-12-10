@@ -1,8 +1,6 @@
 'use strict'
 
-const { flattenRpcResults } = require('../../utils')
 const {
-  WORK_ORDER_THING_TYPE,
   WORK_ORDER_TERMINAL_STATUSES,
   FILE_TYPES,
   WORK_ORDER_FILE_COUNT_CAP_DEFAULT,
@@ -11,19 +9,13 @@ const {
 } = require('../../constants')
 const {
   getWorkOrderRackId,
+  loadWorkOrder,
   assertWorkOrderUnlocked,
   assertActionApplied,
   assertActionsExecuted
 } = require('../lib/work.orders')
 const { safeContentDispositionFilename } = require('../lib/queryUtils')
 const { fileError, storeWorkOrderFile, loadWorkOrderFile } = require('../lib/work.order.files')
-
-async function _loadWorkOrder (ctx, id) {
-  const results = await ctx.dataProxy.requestData('listThings', {
-    query: { id, type: WORK_ORDER_THING_TYPE }
-  })
-  return flattenRpcResults(results)[0] || null
-}
 
 async function _pushWorkOrderUpdate (ctx, req, info) {
   const rackId = await getWorkOrderRackId(ctx)
@@ -60,7 +52,7 @@ async function _withWorkOrderFilesTurn (ctx, woId, fn) {
 // upload for an early answer, and again inside the turn, since the WO may
 // have been locked, closed or filled up while the file was streaming.
 async function _loadWritableWorkOrder (ctx, id, { checkCap = false } = {}) {
-  const wo = await _loadWorkOrder(ctx, id)
+  const wo = await loadWorkOrder(ctx, id)
   if (!wo) {
     const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
     err.statusCode = 404
@@ -88,7 +80,7 @@ async function _writeWorkOrderFiles (ctx, req, files, errCode) {
   const results = await _pushWorkOrderUpdate(ctx, req, { files })
   assertActionApplied(results, errCode)
   const ids = results.map(r => r?.id).filter(id => id !== null && id !== undefined)
-  await assertActionsExecuted(ctx, req, errCode, ids)
+  await assertActionsExecuted(ctx, req, errCode, ids, { strict: true })
 }
 
 async function uploadWorkOrderFile (ctx, req) {
@@ -127,7 +119,7 @@ async function uploadWorkOrderFile (ctx, req) {
 }
 
 async function downloadWorkOrderFile (ctx, req, rep) {
-  const wo = await _loadWorkOrder(ctx, req.params.id)
+  const wo = await loadWorkOrder(ctx, req.params.id)
   if (!wo) {
     const err = new Error('ERR_WORK_ORDER_NOT_FOUND')
     err.statusCode = 404

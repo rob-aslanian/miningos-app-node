@@ -3,6 +3,7 @@
 const test = require('brittle')
 const { getExportType, resolveExport, EXPORT_TYPES } = require('../../../workers/lib/server/lib/export/registry')
 const { getRepairDashboard } = require('../../../workers/lib/server/lib/repair.dashboard')
+const { createMockRouteCache } = require('../helpers/mockHelpers')
 
 const END = Date.UTC(2026, 10, 23, 15)
 const at = (m, d) => Date.UTC(2026, m - 1, d, 10)
@@ -15,6 +16,7 @@ const DATASET = [
 
 function mockCtx (dataset = DATASET) {
   return {
+    ...createMockRouteCache(),
     conf: { featureConfig: { lockedTimezone: 'UTC' } },
     dataProxy: { requestDataMap: async (_m, params) => (params.offset === 0 ? [dataset] : [[]]) }
   }

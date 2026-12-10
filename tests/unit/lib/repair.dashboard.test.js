@@ -2,12 +2,13 @@
 
 const test = require('brittle')
 const {
-  localDateStart,
   buildRepairDashboardBuckets,
   repairDashboardModelOf,
   computeRepairDashboard,
+  clearRepairDashboardCache,
   getRepairDashboard
 } = require('../../../workers/lib/server/lib/repair.dashboard')
+const { createMockRouteCache } = require('../helpers/mockHelpers')
 
 const M63 = 'miner-wm-m63spp'
 const END = Date.UTC(2026, 10, 23, 15) // 23 Nov 2026, 15:00 UTC
@@ -106,7 +107,6 @@ test('repair-dashboard buckets: days are cut in the site timezone', (t) => {
   t.is(b[6].from, '2026-11-23')
   t.is(b[6].start, Date.UTC(2026, 10, 23, 4))
   t.is(b[6].end, Date.UTC(2026, 10, 24, 4))
-  t.is(localDateStart(2026, 12, 0, tz), Date.UTC(2026, 10, 30, 4), 'day 0 rolls back to the last day of the month')
 })
 
 test('repair-dashboard buckets: an unknown range is a 400', (t) => {
@@ -202,6 +202,7 @@ test('repair-dashboard: a subcategory outside the chosen parent, or an unknown k
 function mockCtx (pages, conf = { featureConfig: { lockedTimezone: 'UTC' } }) {
   const calls = []
   const ctx = {
+    ...createMockRouteCache(),
     conf,
     dataProxy: {
       requestDataMap: async (method, params) => {
@@ -241,10 +242,42 @@ test('repair-dashboard load: cuts days in the site timezone', async (t) => {
   t.is(calls[0].params.query['info.closedAt'].$gte, Date.UTC(2026, 10, 17, 4))
 })
 
-test('repair-dashboard load: not cached, so a reopened WO drops out on the next load', async (t) => {
+test('repair-dashboard load: model tabs and drill levels of a window share one rack read', async (t) => {
+  const { ctx, calls } = mockCtx(() => [DATASET])
+  const full = await getRepairDashboard(ctx, { range: 'weekly', end: END })
+  await getRepairDashboard(ctx, { range: 'weekly', end: END, model: M63 })
+  await getRepairDashboard(ctx, { range: 'weekly', end: END, parent: 'hb_repair' })
+  await getRepairDashboard(ctx, { range: 'weekly', end: END - 3600000 })
+  t.is(calls.length, 1, 'one rack read for the whole window')
+  t.is(full.workOrders.length, 4)
+
+  await getRepairDashboard(ctx, { range: 'monthly', end: END })
+  t.is(calls.length, 2, 'another window reads the rack again')
+})
+
+test('repair-dashboard load: a reopened WO drops out once the cache is cleared', async (t) => {
   let data = DATASET
   const { ctx } = mockCtx(() => [data])
   t.is((await getRepairDashboard(ctx, { range: 'weekly', end: END })).workOrders.length, 4)
   data = DATASET.filter(w => w.code !== 'IVI-3-0002')
+  t.is((await getRepairDashboard(ctx, { range: 'weekly', end: END })).workOrders.length, 4, 'served from the cache')
+  clearRepairDashboardCache(ctx)
   t.is((await getRepairDashboard(ctx, { range: 'weekly', end: END })).workOrders.length, 3)
+})
+
+test('repair-dashboard load: logs a spare-part brand with no model mapping once', async (t) => {
+  const part = (id, partCode) => ({ id, code: id, info: { type: 4, status: 'closed', closedAt: END - 86400000, confirmedIssues: ['hb_repair.i2c_bus'], partsMoves: [{ role: 'diagnosis', partCode }] } })
+  // Brands are logged once per process, so these are ones no other test uses.
+  const wos = [part('p-1', 'PS-ZZ-1-01'), part('p-2', 'PS-ZZ-2-01'), part('p-3', 'PS-WM-APW12-01'), part('p-4', 'HB-YY-1-01')]
+  const logged = []
+  const original = console.error
+  console.error = (...args) => logged.push(args)
+  try {
+    await getRepairDashboard(mockCtx(() => [wos]).ctx, { range: 'weekly', end: END })
+    await getRepairDashboard(mockCtx(() => [wos]).ctx, { range: 'weekly', end: END })
+  } finally {
+    console.error = original
+  }
+  const brands = logged.filter(a => a[1] === 'ERR_REPAIR_DASHBOARD_BRAND_UNMAPPED').map(a => [a[2], a[3]])
+  t.alike(brands, [['zz', 'p-1'], ['yy', 'p-4']], 'once per brand, mapped brands not logged')
 })

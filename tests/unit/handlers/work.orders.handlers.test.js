@@ -2,7 +2,7 @@
 
 const test = require('brittle')
 const handlers = require('../../../workers/lib/server/handlers/work.orders.handlers')
-const { createMockCtxWithOrks } = require('../helpers/mockHelpers')
+const { createMockCtxWithOrks, requireWithFastActionPolling } = require('../helpers/mockHelpers')
 
 const RACK = 'inventory-work_order-rack-x'
 
@@ -22,6 +22,7 @@ function buildSubmitFlow ({ rackId = RACK, parts = [] } = {}) {
       return { id: 'action-1', errors: [] }
     }
     if (method === 'listThings') return parts
+    if (method === 'getActionsBatch') return params.ids.map(() => ({ type: 'done', action: { targets: {} } }))
     return null
   }
   const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'k' }], handler)
@@ -1719,6 +1720,7 @@ function lockFlow (wo) {
     if (method === 'listThings') return wo ? [structuredClone(wo)] : []
     if (method === 'pushAction') { pushed.push(params); return { id: 'action-1', errors: [] } }
     if (method === 'saveThingComment') { comments.push(params); return 1 }
+    if (method === 'getActionsBatch') return params.ids.map(() => ({ type: 'done', action: { targets: {} } }))
     return null
   })
   ctx.authLib = mockAuthLib
@@ -1885,6 +1887,49 @@ test('handlers: updateWorkOrder refuses confirmedIssues on a locked WO before pu
     /ERR_WO_LOCKED/
   )
   t.is(flow.pushed.length, 0)
+})
+
+test('handlers: close, a confirmedIssues update, lock and unlock 409 when the ork never reports the action', async (t) => {
+  const fast = requireWithFastActionPolling('../../../workers/lib/server/handlers/work.orders.handlers')
+  const wo = { id: 'wo-1', info: { type: 3, status: 'closed', locked: false } }
+  const calls = [
+    ['closeWorkOrder', {}, 'ERR_WO_CLOSE_FAILED'],
+    ['updateWorkOrder', { confirmedIssues: ['hb_repair.i2c_bus'] }, 'ERR_WO_UPDATE_FAILED'],
+    ['lockWorkOrder', undefined, 'ERR_WO_LOCK_FAILED'],
+    ['unlockWorkOrder', undefined, 'ERR_WO_UNLOCK_FAILED']
+  ]
+  for (const [name, body, code] of calls) {
+    const pushed = []
+    const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'k' }], async (_k, method, params) => {
+      if (method === 'pushAction') { pushed.push(params); return { id: 'action-1', errors: [] } }
+      if (method === 'listThings') return [structuredClone(wo)]
+      if (method === 'getActionsBatch') throw new Error('ork unreachable')
+      return null
+    })
+    ctx.authLib = mockAuthLib
+    ctx._workOrderRackId = RACK
+    const err = await fast[name](ctx, { ...userMeta(), params: { id: 'wo-1' }, body }).catch(e => e)
+    t.is(err?.message, `${code}:ERR_ACTION_NOT_CONFIRMED`, name)
+    t.is(err?.statusCode, 409, `${name} answers 409, not a silent 200`)
+    t.is(pushed.length, 1, `${name} pushed once`)
+  }
+})
+
+test('handlers: lockWorkOrder returns the rack refusal of a concurrent lock as a 400', async (t) => {
+  const flow = buildCloseFlow({ wo: UNLOCKED_WO, rackError: 'ERR_WO_LOCKED' })
+  const err = await handlers.lockWorkOrder(flow.ctx, { ...userMeta(), params: { id: 'wo-1' } }).catch(e => e)
+  t.is(err?.message, 'ERR_WO_LOCKED')
+  t.is(err?.statusCode, 400)
+})
+
+test('handlers: close, reopen and update drop the cached repair dashboard reads', async (t) => {
+  for (const [name, body] of [['closeWorkOrder', {}], ['reopenWorkOrder', {}], ['updateWorkOrder', { issue: 'x' }]]) {
+    const flow = buildCloseFlow({ wo: UNLOCKED_WO })
+    const removed = []
+    flow.ctx.lru_30s = { cache: { keys: ['work-orders/repair-dashboard:1:2', 'other:1'], remove: (k) => removed.push(k) } }
+    await handlers[name](flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body })
+    t.alike(removed, ['work-orders/repair-dashboard:1:2'], name)
+  }
 })
 
 test('handlers: getConfirmedIssues returns every parent with its keyed, labelled subcategories', (t) => {

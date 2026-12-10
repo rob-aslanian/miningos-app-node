@@ -7,6 +7,7 @@ const {
   nextLocalDayStart,
   localWeekStart,
   localMonthStartTs,
+  localDateStart,
   zoneOffsetMs,
   convertMsToSeconds,
   aggregateByPeriod,
@@ -35,6 +36,14 @@ test('localDayStart - aligns to local midnight for a non-UTC zone', (t) => {
   const ts = Date.UTC(2026, 8, 1, 2)
   t.is(localDayStart(ts, 'America/Campo_Grande'), Date.UTC(2026, 7, 31, 4))
   t.pass()
+})
+
+test('localDateStart - local midnight of a calendar date, rolling over out-of-range days', (t) => {
+  const tz = 'America/Campo_Grande' // UTC-4
+  t.is(localDateStart(2026, 11, 23, tz), Date.UTC(2026, 10, 23, 4))
+  t.is(localDateStart(2026, 12, 0, tz), Date.UTC(2026, 10, 30, 4), 'day 0 rolls back to the last day of the month')
+  t.is(localDateStart(2026, 13, 1, 'UTC'), Date.UTC(2027, 0, 1), 'month 13 rolls into the next year')
+  t.exception(() => localDateStart(2026, 1, 1), /timezone is required/)
 })
 
 test('localDayStart - throws without a timezone instead of guessing one', async (t) => {

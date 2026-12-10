@@ -9,10 +9,14 @@ const {
   REPAIR_DASHBOARD_HBM_MODEL,
   REPAIR_DASHBOARD_UNKNOWN_MODEL,
   REPAIR_DASHBOARD_BRAND_MINER_MODELS,
-  LOCKED_TIMEZONE_DEFAULT
+  LOCKED_TIMEZONE_DEFAULT,
+  ENDPOINTS
 } = require('../../constants')
-const { zoneOffsetMs, localDayStart, localDateParts } = require('../../period.utils')
+const { localDateStart, localDateParts } = require('../../period.utils')
 const { pagedListThings } = require('./export/types/pagedListThings')
+const { cachedRoute, clearCachedRoute } = require('./cachedRoute')
+
+const CACHE_PREFIX = 'work-orders/repair-dashboard'
 
 const PARENTS = new Map(WORK_ORDER_CONFIRMED_ISSUES.map(parent => [parent.key, parent]))
 const SUBS = new Map(WORK_ORDER_CONFIRMED_ISSUES.flatMap(parent =>
@@ -41,14 +45,6 @@ function badRequest (code) {
 }
 
 const pad = (n) => String(n).padStart(2, '0')
-
-// First instant of the local day year-month-day in timeZone. Days and months
-// out of range roll over, as with Date.UTC, so day 0 is the previous month's
-// last day. Local noon is always inside the day, whatever the DST shift.
-function localDateStart (year, month, day, timeZone) {
-  const noon = Date.UTC(year, month - 1, day, 12)
-  return localDayStart(noon - zoneOffsetMs(noon, timeZone), timeZone)
-}
 
 function localDateKey (ts, timeZone) {
   const { year, month, day } = localDateParts(ts, timeZone)
@@ -235,8 +231,34 @@ async function loadRepairDashboardWorkOrders (ctx, start, end) {
   return [...byId.values()]
 }
 
-// Reads closed repair WOs straight from the rack on every call: no cache, so a
-// reopened WO drops out on the next load. Days are cut in the site timezone.
+const loggedBrands = new Set()
+
+// A spare-part WO whose brand has no entry in REPAIR_DASHBOARD_BRAND_MINER_MODELS
+// counts under the unknown model. Logged once per brand, so a missing mapping
+// can be told from missing data.
+function logUnmappedBrands (wos) {
+  for (const wo of wos) {
+    const info = wo?.info || {}
+    if (info.type === WORK_ORDER_TYPES.HBM || info.type === WORK_ORDER_TYPES.MICROBT_MINER) continue
+    const brand = brandOfWorkOrder(info)
+    if (brand && Object.hasOwn(REPAIR_DASHBOARD_BRAND_MINER_MODELS, brand)) continue
+    const key = brand || '-'
+    if (loggedBrands.has(key)) continue
+    loggedBrands.add(key)
+    console.error(new Date().toISOString(), 'ERR_REPAIR_DASHBOARD_BRAND_UNMAPPED', key, wo.code || wo.id)
+  }
+}
+
+// Drops the cached rack reads after a WO write that can move a WO in or out
+// of the dashboard (close, reopen, update), so this node shows it on the next
+// load. Writes made elsewhere show once the short cache entry expires.
+function clearRepairDashboardCache (ctx) {
+  clearCachedRoute(ctx, ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD, CACHE_PREFIX)
+}
+
+// The rack read depends only on the window, which is cut at whole local days,
+// so every model tab, drill level and the CSV export of a window share it.
+// Days are cut in the site timezone.
 async function getRepairDashboard (ctx, { range, end, model, parent, sub } = {}) {
   const timezone = siteTimezone(ctx)
   const opts = {
@@ -249,16 +271,22 @@ async function getRepairDashboard (ctx, { range, end, model, parent, sub } = {})
   }
   assertRepairDashboardDrill(opts.parent, opts.sub)
   const buckets = buildRepairDashboardBuckets(opts.range, opts.end, timezone)
-  const wos = await loadRepairDashboardWorkOrders(ctx, buckets[0].start, buckets[buckets.length - 1].end)
+  const start = buckets[0].start
+  const windowEnd = buckets[buckets.length - 1].end
+  const wos = await cachedRoute(ctx, [CACHE_PREFIX, start, windowEnd], ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD, async () => {
+    const loaded = await loadRepairDashboardWorkOrders(ctx, start, windowEnd)
+    logUnmappedBrands(loaded)
+    return loaded
+  })
   return computeRepairDashboard(wos, opts)
 }
 
 module.exports = {
-  localDateStart,
   buildRepairDashboardBuckets,
   repairDashboardModelOf,
   assertRepairDashboardDrill,
   computeRepairDashboard,
   loadRepairDashboardWorkOrders,
+  clearRepairDashboardCache,
   getRepairDashboard
 }

@@ -129,7 +129,9 @@ const REPAIR_DASHBOARD_HBM_MODEL = 'hbm'
 // A WO whose model cannot be told; it still counts in Lab Total.
 const REPAIR_DASHBOARD_UNKNOWN_MODEL = 'unknown'
 // Spare-part (type 4) WOs count under the miner model of the part's brand,
-// keyed by the lower-case brand code of the part code (PS-WM-...).
+// keyed by the lower-case brand code of the part code (PS-WM-...). The model
+// ids are copies of the device workers' own (miner-wm-m63spp is in
+// miningos-wrk-miner-whatsminer workers/lib/constants.js); keep them in step.
 const REPAIR_DASHBOARD_BRAND_MINER_MODELS = { wm: 'miner-wm-m63spp' }
 const WORK_ORDER_CONFIRMED_ISSUE_KEYS = WORK_ORDER_CONFIRMED_ISSUES.flatMap(parent => parent.subs.map(sub => sub.key))
 // Suffix the UI puts on part-repair action batches, whose batch UID is the WO id.
@@ -151,7 +153,8 @@ const RACK_VALIDATION_ERRORS = [
   'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED',
   'ERR_WO_CLOSE_REMARKS_REQUIRED',
   'ERR_WO_CONFIRMED_ISSUES_INVALID',
-  'ERR_WO_LOCKED'
+  'ERR_WO_LOCKED',
+  'ERR_WO_LOCK_INVALID'
 ]
 const FILE_TYPES = { WORK_ORDER: 'work_order' }
 const WORK_ORDER_ACTION_WAIT_ATTEMPTS = 8

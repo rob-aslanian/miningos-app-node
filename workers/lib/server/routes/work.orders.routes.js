@@ -74,7 +74,8 @@ module.exports = (ctx) => [
       [AUTH_PERMISSIONS.WORK_ORDER]
     )
   },
-  // Not cached: a reopened WO must drop out on the next load.
+  // Not cached as a whole: the rack read under it is cached per window and
+  // dropped on close, reopen and update (see getRepairDashboard).
   {
     method: HTTP_METHODS.GET,
     url: ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD,
