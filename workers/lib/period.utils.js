@@ -229,6 +229,7 @@ module.exports = {
   nextLocalDayStart,
   localWeekStart,
   localMonthStartTs,
+  localDateParts,
   convertMsToSeconds,
   aggregateByPeriod,
   requireZone

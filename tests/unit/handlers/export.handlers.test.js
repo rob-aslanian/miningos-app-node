@@ -147,7 +147,8 @@ test('exportRoute checks the expected read permission per export type', async (t
     [{ type: 'container-miner-stats', container: '7' }, ['reporting:r']],
     [{ type: 'historical-miner-kpi', statKey: 'stat-5m', start: 0, end: 1 }, ['reporting:r']],
     [{ type: 'forecast-overview' }, ['forecast_overview:r']],
-    [{ type: 'historical-forecast', start: 1, end: 2 }, ['forecast_overview:r']]
+    [{ type: 'historical-forecast', start: 1, end: 2 }, ['forecast_overview:r']],
+    [{ type: 'repair-dashboard', range: 'weekly' }, ['repair_dashboard:r']]
   ]
   for (const [query, perms] of cases) {
     let seen = null
@@ -166,6 +167,16 @@ test('exportRoute rejects a token without the required permission with 401', asy
   ctx.authLib.tokenHasPerms = async () => false
   const reply = makeMockReply()
   await exportRoute(ctx, makeMockReq({ type: 'miner-stats' }), reply)
+
+  t.is(reply.statusCode, 401)
+  t.is(reply.body.message, 'ERR_AUTH_FAIL_NO_PERMS')
+})
+
+test('exportRoute refuses the repair dashboard CSV without repair_dashboard, before reading any WO', async (t) => {
+  const ctx = makeMockCtx(async () => { throw new Error('should not read') })
+  ctx.authLib.tokenHasPerms = async (token, write, requestedPerms) => !requestedPerms.includes('repair_dashboard:r')
+  const reply = makeMockReply()
+  await exportRoute(ctx, makeMockReq({ type: 'repair-dashboard', range: 'weekly' }), reply)
 
   t.is(reply.statusCode, 401)
   t.is(reply.body.message, 'ERR_AUTH_FAIL_NO_PERMS')

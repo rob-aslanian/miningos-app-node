@@ -122,6 +122,15 @@ const WORK_ORDER_CONFIRMED_ISSUES = [
     ]
   }
 ]
+// Repair Dashboard windows: 7 daily bars, 4 blocks of 7 days, half-months of
+// the current and two previous months, current and five previous months.
+const REPAIR_DASHBOARD_RANGES = { WEEKLY: 'weekly', MONTHLY: 'monthly', THREE_MONTHS: '3m', SIX_MONTHS: '6m' }
+const REPAIR_DASHBOARD_HBM_MODEL = 'hbm'
+// A WO whose model cannot be told; it still counts in Lab Total.
+const REPAIR_DASHBOARD_UNKNOWN_MODEL = 'unknown'
+// Spare-part (type 4) WOs count under the miner model of the part's brand,
+// keyed by the lower-case brand code of the part code (PS-WM-...).
+const REPAIR_DASHBOARD_BRAND_MINER_MODELS = { wm: 'miner-wm-m63spp' }
 const WORK_ORDER_CONFIRMED_ISSUE_KEYS = WORK_ORDER_CONFIRMED_ISSUES.flatMap(parent => parent.subs.map(sub => sub.key))
 // Suffix the UI puts on part-repair action batches, whose batch UID is the WO id.
 const WORK_ORDER_REPAIR_BATCH_SUFFIX = 'repair'
@@ -358,6 +367,7 @@ const ENDPOINTS = {
   WORK_ORDER_LOCK: '/auth/work-orders/:id/lock',
   WORK_ORDER_UNLOCK: '/auth/work-orders/:id/unlock',
   WORK_ORDER_REPLACE_PART: '/auth/work-orders/:id/replace-part',
+  WORK_ORDER_REPAIR_DASHBOARD: '/auth/work-orders/repair-dashboard',
   WORK_ORDER_CONFIRMED_ISSUES: '/auth/work-orders/confirmed-issues',
   // Spare Part endpoints
   SPARE_PARTS: '/auth/spare-parts',
@@ -1730,6 +1740,10 @@ module.exports = {
   WORK_ORDER_NOTE_KIND,
   WORK_ORDER_CONFIRMED_ISSUES,
   WORK_ORDER_CONFIRMED_ISSUE_KEYS,
+  REPAIR_DASHBOARD_RANGES,
+  REPAIR_DASHBOARD_HBM_MODEL,
+  REPAIR_DASHBOARD_UNKNOWN_MODEL,
+  REPAIR_DASHBOARD_BRAND_MINER_MODELS,
   WORK_ORDER_REPAIR_BATCH_SUFFIX,
   WORK_ORDER_VALID_DEVICE_TYPES,
   MINER_LOCATIONS,

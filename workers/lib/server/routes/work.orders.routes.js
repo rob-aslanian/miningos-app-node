@@ -28,6 +28,7 @@ const {
   getConfirmedIssues
 } = require('../handlers/work.orders.handlers')
 const { replaceWorkOrderPart } = require('../handlers/work.order.replace.handlers')
+const { getRepairDashboardRoute } = require('../handlers/repair.dashboard.handlers')
 const { createAuthRoute, createCachedAuthRoute, rejectTimezone } = require('../lib/routeHelpers')
 const { stableJsonString } = require('../../utils')
 
@@ -72,6 +73,14 @@ module.exports = (ctx) => [
       listWorkOrders,
       [AUTH_PERMISSIONS.WORK_ORDER]
     )
+  },
+  // Not cached: a reopened WO must drop out on the next load.
+  {
+    method: HTTP_METHODS.GET,
+    url: ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD,
+    schema: schemas.repairDashboard,
+    preValidation: rejectTimezone(),
+    ...createAuthRoute(ctx, getRepairDashboardRoute, [AUTH_PERMISSIONS.REPAIR_DASHBOARD])
   },
   {
     method: HTTP_METHODS.GET,
