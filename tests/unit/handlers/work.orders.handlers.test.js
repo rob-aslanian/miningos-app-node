@@ -1226,7 +1226,7 @@ test('handlers: closeWorkOrder maps to updateThing with status=closed and finalR
   t.is(flow.lastPush.params[0].id, 'wo-1')
   t.is(flow.lastPush.params[0].info.status, 'closed')
   t.is(flow.lastPush.params[0].info.finalResult, 'replaced PSU')
-  t.ok(flow.lastPush.params[0].info.closedAt, 'stamps closedAt')
+  t.absent('closedAt' in flow.lastPush.params[0].info, 'the rack stamps closedAt')
 })
 
 test('handlers: cancelWorkOrder maps to updateThing with status=cancelled', async (t) => {
@@ -1240,7 +1240,7 @@ test('handlers: cancelWorkOrder maps to updateThing with status=cancelled', asyn
   t.is(flow.lastPush.params[0].info.cancelReason, 'duplicate')
 })
 
-test('handlers: reopenWorkOrder maps to updateThing with status=open and clears closedAt', async (t) => {
+test('handlers: reopenWorkOrder maps to updateThing with status=open and leaves closedAt to the rack', async (t) => {
   const flow = buildSubmitFlow()
   await handlers.reopenWorkOrder(flow.ctx, {
     ...userMeta(),
@@ -1250,7 +1250,7 @@ test('handlers: reopenWorkOrder maps to updateThing with status=open and clears 
   t.is(flow.lastPush.action, 'updateThing')
   t.is(flow.lastPush.params[0].id, 'wo-1')
   t.is(flow.lastPush.params[0].info.status, 'open')
-  t.is(flow.lastPush.params[0].info.closedAt, null, 'clears closedAt')
+  t.absent('closedAt' in flow.lastPush.params[0].info, 'the rack clears closedAt')
   t.is(flow.lastPush.params[0].info.reopenReason, 'rework needed')
 })
 
@@ -1814,4 +1814,86 @@ test('handlers: listWorkOrders defaults lock fields only when no projection was 
   const projected = listFlow({ items: [{ id: 'wo-1', info: { status: 'open' } }], total: 1 })
   const p = await handlers.listWorkOrders(projected.ctx, { query: { fields: '{"info.status":1}' } })
   t.absent('locked' in p.data[0].info, 'a projected WO is returned as projected')
+})
+
+// A WO rack that answers listThings with wo and reports rackError, if any, on
+// the executed updateThing action.
+function buildCloseFlow ({ wo = null, rackError = null } = {}) {
+  const pushed = []
+  const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'k' }], async (_k, method, params) => {
+    if (method === 'pushAction') { pushed.push(params); return { id: 'action-1', errors: [] } }
+    if (method === 'listThings') return wo ? [wo] : []
+    if (method === 'getActionsBatch') {
+      const call = rackError ? { id: 'wo-1', error: `[HRPC_ERR]=${rackError}` } : { id: 'wo-1', result: 1 }
+      return [{ type: 'done', action: { targets: { [RACK]: { calls: [call] } } } }]
+    }
+    return null
+  })
+  ctx.authLib = mockAuthLib
+  ctx._workOrderRackId = RACK
+  return { ctx, pushed }
+}
+
+test('handlers: closeWorkOrder returns each rack close check refusal as a 400', async (t) => {
+  for (const code of ['ERR_WO_CLOSE_ISSUE_REQUIRED', 'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED', 'ERR_WO_CLOSE_REMARKS_REQUIRED']) {
+    const flow = buildCloseFlow({ rackError: code })
+    let err
+    try {
+      await handlers.closeWorkOrder(flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body: {} })
+    } catch (e) { err = e }
+    t.is(err?.message, code)
+    t.is(err?.statusCode, 400, `${code} is a 400`)
+  }
+})
+
+test('handlers: closeWorkOrder resolves once the rack applied the close', async (t) => {
+  const flow = buildCloseFlow()
+  const results = await handlers.closeWorkOrder(flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body: {} })
+  t.is(results[0].id, 'action-1')
+  t.alike(flow.pushed[0].params[0].info, { status: 'closed' })
+})
+
+test('handlers: updateWorkOrder sets confirmedIssues on a closed unlocked WO', async (t) => {
+  const wo = { id: 'wo-1', info: { type: 3, status: 'closed', locked: false, closedAt: 1000 } }
+  const flow = buildCloseFlow({ wo })
+  const results = await handlers.updateWorkOrder(flow.ctx, {
+    ...userMeta(),
+    params: { id: 'wo-1' },
+    body: { confirmedIssues: ['hb_repair.i2c_bus', 'psu_replace.erratic_behavior'] }
+  })
+  t.is(results[0].id, 'action-1')
+  const update = flow.pushed.find(p => p.action === 'updateThing')
+  t.alike(update.params[0].info, { confirmedIssues: ['hb_repair.i2c_bus', 'psu_replace.erratic_behavior'] })
+})
+
+test('handlers: updateWorkOrder returns a rack refusal of confirmedIssues as a 400', async (t) => {
+  const wo = { id: 'wo-1', info: { type: 5, status: 'closed', locked: false } }
+  const flow = buildCloseFlow({ wo, rackError: 'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED' })
+  let err
+  try {
+    await handlers.updateWorkOrder(flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body: { confirmedIssues: [] } })
+  } catch (e) { err = e }
+  t.is(err?.message, 'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED')
+  t.is(err?.statusCode, 400)
+})
+
+test('handlers: updateWorkOrder refuses confirmedIssues on a locked WO before pushing', async (t) => {
+  const wo = { id: 'wo-1', info: { type: 3, status: 'closed', locked: true } }
+  const flow = buildCloseFlow({ wo })
+  await t.exception(
+    () => handlers.updateWorkOrder(flow.ctx, { ...userMeta(), params: { id: 'wo-1' }, body: { confirmedIssues: ['other.clarify_in_remarks'] } }),
+    /ERR_WO_LOCKED/
+  )
+  t.is(flow.pushed.length, 0)
+})
+
+test('handlers: getConfirmedIssues returns every parent with its keyed, labelled subcategories', (t) => {
+  const tree = handlers.getConfirmedIssues()
+  t.alike(tree.map(p => p.key), ['config_software', 'cb_replace', 'psu_replace', 'hb_repair', 'other'])
+  const subs = tree.flatMap(p => p.subs.map(s => ({ ...s, parent: p.key })))
+  t.is(subs.length, 15)
+  for (const sub of subs) {
+    t.ok(sub.key.startsWith(`${sub.parent}.`), sub.key)
+    t.ok(sub.label && sub.description, `${sub.key} has a label and description`)
+  }
 })

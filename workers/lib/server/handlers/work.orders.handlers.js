@@ -9,6 +9,7 @@ const {
   WORK_ORDER_HBM_DEVICE_TYPES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
+  WORK_ORDER_CONFIRMED_ISSUES,
   WORK_ORDER_VALID_DEVICE_TYPES,
   SPARE_PART_INITIAL_LOCATION,
   MINER_ROOM_LOCATION,
@@ -654,23 +655,40 @@ async function _assertUnlocked (ctx, id) {
   assertWorkOrderUnlocked(await loadWorkOrder(ctx, id))
 }
 
+// WO writes are queued actions. Waiting for the outcome lets a rack refusal,
+// such as a failed close check, reach the caller as a 400.
+async function _submitWorkOrderUpdateConfirmed (ctx, req, info, errCode) {
+  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
+  assertActionApplied(results, errCode)
+  const ids = results.map(r => r?.id).filter(id => id !== null && id !== undefined)
+  await assertActionsExecuted(ctx, req, errCode, ids)
+  return results
+}
+
 async function updateWorkOrder (ctx, req) {
   await _assertUnlocked(ctx, req.params.id)
   const { info: extraInfo, ...body } = req.body
   const info = { ...body, ...extraInfo }
   const changed = await changeWorkOrderPart(ctx, req, info)
   if (changed) return changed
+  // confirmedIssues may be set on a closed WO, where the rack can refuse it.
+  if (info.confirmedIssues !== undefined) {
+    const results = await _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_UPDATE_FAILED')
+    await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)
+    return results
+  }
   const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
   const failed = (results || []).some(r => r?.errors?.length)
   if (!failed) await _syncMinerMacAddress(ctx, req, req.params.id, info.partsMoves)
   return results
 }
 
+// The rack stamps closedAt and runs the repair close checks.
 async function closeWorkOrder (ctx, req) {
   await _assertUnlocked(ctx, req.params.id)
-  const info = { status: 'closed', closedAt: Date.now() }
+  const info = { status: 'closed' }
   if (req.body?.finalResult) info.finalResult = req.body.finalResult
-  return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
+  return _submitWorkOrderUpdateConfirmed(ctx, req, info, 'ERR_WO_CLOSE_FAILED')
 }
 
 async function cancelWorkOrder (ctx, req) {
@@ -682,7 +700,8 @@ async function cancelWorkOrder (ctx, req) {
 
 async function reopenWorkOrder (ctx, req) {
   await _assertUnlocked(ctx, req.params.id)
-  const info = { status: 'open', closedAt: null }
+  // The rack clears closedAt.
+  const info = { status: 'open' }
   if (req.body?.reason) info.reopenReason = req.body.reason
   return submitWorkOrderAction(ctx, req, 'updateThing', { id: req.params.id, info })
 }
@@ -952,6 +971,10 @@ async function getWorkOrderAudit (ctx, req) {
   return flattenRpcResults(results)
 }
 
+function getConfirmedIssues () {
+  return WORK_ORDER_CONFIRMED_ISSUES
+}
+
 module.exports = {
   createWorkOrder,
   createWorkOrdersBatch,
@@ -970,5 +993,6 @@ module.exports = {
   getWorkOrderAudit,
   exportWorkOrder,
   exportWorkOrdersRma,
-  exportWorkOrdersBulk
+  exportWorkOrdersBulk,
+  getConfirmedIssues
 }

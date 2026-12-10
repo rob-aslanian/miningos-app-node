@@ -36,7 +36,8 @@ test('work.orders.routes: registers every WO endpoint', (t) => {
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_NOTES },
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT },
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_RMA },
-    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_BULK }
+    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_BULK },
+    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_CONFIRMED_ISSUES }
   ]
   for (const e of expected) {
     const found = routes.find(r => r.method === e.method && r.url === e.url)

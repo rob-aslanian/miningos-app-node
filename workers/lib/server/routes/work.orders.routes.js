@@ -24,7 +24,8 @@ const {
   getWorkOrderAudit,
   exportWorkOrder,
   exportWorkOrdersRma,
-  exportWorkOrdersBulk
+  exportWorkOrdersBulk,
+  getConfirmedIssues
 } = require('../handlers/work.orders.handlers')
 const { replaceWorkOrderPart } = require('../handlers/work.order.replace.handlers')
 const { createAuthRoute, createCachedAuthRoute, rejectTimezone } = require('../lib/routeHelpers')
@@ -71,6 +72,11 @@ module.exports = (ctx) => [
       listWorkOrders,
       [AUTH_PERMISSIONS.WORK_ORDER]
     )
+  },
+  {
+    method: HTTP_METHODS.GET,
+    url: ENDPOINTS.WORK_ORDER_CONFIRMED_ISSUES,
+    ...createAuthRoute(ctx, getConfirmedIssues, [AUTH_PERMISSIONS.WORK_ORDER])
   },
   {
     method: HTTP_METHODS.GET,

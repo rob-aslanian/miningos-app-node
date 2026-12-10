@@ -72,6 +72,57 @@ const HBM_CONFIG_CACHE_MS = 30 * 1000
 const SPARE_PART_SCOPES = { HBM: 'hbm', STANDARD: 'standard' }
 const WORK_ORDER_TERMINAL_STATUSES = ['closed', 'cancelled']
 const WORK_ORDER_NOTE_KIND = 'note'
+// Confirmed issues taxonomy, served to the UI and used by the dashboard export.
+// Keys mirror WORK_ORDER_CONFIRMED_ISSUES in the WO rack, which validates them;
+// a key carries its parent because some labels exist under two parents.
+const WORK_ORDER_CONFIRMED_ISSUES = [
+  {
+    key: 'config_software',
+    label: 'Config / Software',
+    subs: [
+      { key: 'config_software.pools_configuration', label: 'Pools configuration', description: 'Fails to accept or retain pool configuration' },
+      { key: 'config_software.os_reinstall', label: 'OS reinstall', description: 'Full physical OS re-flash' },
+      { key: 'config_software.fw', label: 'FW (upgrade or reinstall)', description: 'Firmware inconsistencies (unscheduled recovery/reinstall, not routine upgrade)' }
+    ]
+  },
+  {
+    key: 'cb_replace',
+    label: 'CB replace',
+    subs: [
+      { key: 'cb_replace.no_turn_on', label: 'no turn on', description: 'Does not power on despite receiving input power' },
+      { key: 'cb_replace.erratic_behavior', label: 'erratic behavior', description: 'Unresponsive or fails to keep the miner hashing steadily' },
+      { key: 'cb_replace.network_fail', label: 'network fail', description: 'Not visible or unreachable on the network' }
+    ]
+  },
+  {
+    key: 'psu_replace',
+    label: 'PSU replace',
+    subs: [
+      { key: 'psu_replace.no_turn_on_cb', label: 'no turn on - CB', description: 'Does not power on; fails to supply voltage to the Control Board (CB)' },
+      { key: 'psu_replace.no_power_to_hb', label: 'no power to HB', description: 'Fails to supply output voltage to the Hashboard(s) (HB)' },
+      { key: 'psu_replace.erratic_behavior', label: 'erratic behavior', description: 'Unresponsive or unstable output; triggers a specific message' }
+    ]
+  },
+  {
+    key: 'hb_repair',
+    label: 'HB repair',
+    subs: [
+      { key: 'hb_repair.i2c_bus', label: 'I2C bus', description: 'EEPROM or temperature sensor failure on the I2C bus' },
+      { key: 'hb_repair.uart_io', label: 'UART I/O', description: 'Level shifters, RST feedback, or data-in / data-out signal lines' },
+      { key: 'hb_repair.asic_group_ldo', label: 'Asic group - LDO or signal power bus', description: 'LDOs, peripheral resistors, and decoupling capacitors' },
+      { key: 'hb_repair.asic_group_short', label: 'Asic group - Asic chip short (signal or power)', description: 'ASIC chip pulling a signal or power rail to short circuit (verified via multimeter)' },
+      { key: 'hb_repair.single_asic', label: 'Single Asic chip (no short)', description: 'Single ASIC exhibiting a logic fault with no measurable electrical short/defect' }
+    ]
+  },
+  {
+    key: 'other',
+    label: 'Other',
+    subs: [
+      { key: 'other.clarify_in_remarks', label: 'Clarify in "Remarks"', description: 'Outlier / uncataloged failure (mandatory explanation in Remarks)' }
+    ]
+  }
+]
+const WORK_ORDER_CONFIRMED_ISSUE_KEYS = WORK_ORDER_CONFIRMED_ISSUES.flatMap(parent => parent.subs.map(sub => sub.key))
 // Suffix the UI puts on part-repair action batches, whose batch UID is the WO id.
 const WORK_ORDER_REPAIR_BATCH_SUFFIX = 'repair'
 const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller']
@@ -90,6 +141,7 @@ const RACK_VALIDATION_ERRORS = [
   'ERR_WO_CLOSE_ISSUE_REQUIRED',
   'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED',
   'ERR_WO_CLOSE_REMARKS_REQUIRED',
+  'ERR_WO_CONFIRMED_ISSUES_INVALID',
   'ERR_WO_LOCKED'
 ]
 const FILE_TYPES = { WORK_ORDER: 'work_order' }
@@ -306,6 +358,7 @@ const ENDPOINTS = {
   WORK_ORDER_LOCK: '/auth/work-orders/:id/lock',
   WORK_ORDER_UNLOCK: '/auth/work-orders/:id/unlock',
   WORK_ORDER_REPLACE_PART: '/auth/work-orders/:id/replace-part',
+  WORK_ORDER_CONFIRMED_ISSUES: '/auth/work-orders/confirmed-issues',
   // Spare Part endpoints
   SPARE_PARTS: '/auth/spare-parts',
   SPARE_PARTS_BATCH: '/auth/spare-parts/batch',
@@ -1675,6 +1728,8 @@ module.exports = {
   RACK_VALIDATION_ERRORS,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
+  WORK_ORDER_CONFIRMED_ISSUES,
+  WORK_ORDER_CONFIRMED_ISSUE_KEYS,
   WORK_ORDER_REPAIR_BATCH_SUFFIX,
   WORK_ORDER_VALID_DEVICE_TYPES,
   MINER_LOCATIONS,
