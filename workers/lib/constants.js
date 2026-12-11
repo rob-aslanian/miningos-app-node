@@ -48,6 +48,8 @@ const AUTH_PERMISSIONS = {
   POOL_CONFIG: 'pool_config',
   POOL_CONFIG_APPROVE: 'pool_config_approve',
   WORK_ORDER: 'work_order',
+  WORK_ORDER_LOCK: 'work_order_lock',
+  REPAIR_DASHBOARD: 'repair_dashboard',
   ALERT_CONFIG: 'alert_config',
   ALERT_CONFIG_SENSITIVE: 'alert_config_sensitive'
 }
@@ -70,6 +72,70 @@ const HBM_CONFIG_CACHE_MS = 30 * 1000
 const SPARE_PART_SCOPES = { HBM: 'hbm', STANDARD: 'standard' }
 const WORK_ORDER_TERMINAL_STATUSES = ['closed', 'cancelled']
 const WORK_ORDER_NOTE_KIND = 'note'
+// Confirmed issues taxonomy, served to the UI and used by the dashboard export.
+// Keys mirror WORK_ORDER_CONFIRMED_ISSUES in the WO rack, which validates them;
+// a key carries its parent because some labels exist under two parents.
+const WORK_ORDER_CONFIRMED_ISSUES = [
+  {
+    key: 'config_software',
+    label: 'Config / Software',
+    subs: [
+      { key: 'config_software.pools_configuration', label: 'Pools configuration', description: 'Fails to accept or retain pool configuration' },
+      { key: 'config_software.os_reinstall', label: 'OS reinstall', description: 'Full physical OS re-flash' },
+      { key: 'config_software.fw', label: 'FW (upgrade or reinstall)', description: 'Firmware inconsistencies (unscheduled recovery/reinstall, not routine upgrade)' }
+    ]
+  },
+  {
+    key: 'cb_replace',
+    label: 'CB replace',
+    subs: [
+      { key: 'cb_replace.no_turn_on', label: 'no turn on', description: 'Does not power on despite receiving input power' },
+      { key: 'cb_replace.erratic_behavior', label: 'erratic behavior', description: 'Unresponsive or fails to keep the miner hashing steadily' },
+      { key: 'cb_replace.network_fail', label: 'network fail', description: 'Not visible or unreachable on the network' }
+    ]
+  },
+  {
+    key: 'psu_replace',
+    label: 'PSU replace',
+    subs: [
+      { key: 'psu_replace.no_turn_on_cb', label: 'no turn on - CB', description: 'Does not power on; fails to supply voltage to the Control Board (CB)' },
+      { key: 'psu_replace.no_power_to_hb', label: 'no power to HB', description: 'Fails to supply output voltage to the Hashboard(s) (HB)' },
+      { key: 'psu_replace.erratic_behavior', label: 'erratic behavior', description: 'Unresponsive or unstable output; triggers a specific message' }
+    ]
+  },
+  {
+    key: 'hb_repair',
+    label: 'HB repair',
+    subs: [
+      { key: 'hb_repair.i2c_bus', label: 'I2C bus', description: 'EEPROM or temperature sensor failure on the I2C bus' },
+      { key: 'hb_repair.uart_io', label: 'UART I/O', description: 'Level shifters, RST feedback, or data-in / data-out signal lines' },
+      { key: 'hb_repair.asic_group_ldo', label: 'Asic group - LDO or signal power bus', description: 'LDOs, peripheral resistors, and decoupling capacitors' },
+      { key: 'hb_repair.asic_group_short', label: 'Asic group - Asic chip short (signal or power)', description: 'ASIC chip pulling a signal or power rail to short circuit (verified via multimeter)' },
+      { key: 'hb_repair.single_asic', label: 'Single Asic chip (no short)', description: 'Single ASIC exhibiting a logic fault with no measurable electrical short/defect' }
+    ]
+  },
+  {
+    key: 'other',
+    label: 'Other',
+    subs: [
+      { key: 'other.clarify_in_remarks', label: 'Clarify in "Remarks"', description: 'Outlier / uncataloged failure (mandatory explanation in Remarks)' }
+    ]
+  }
+]
+// Repair Dashboard windows: 7 daily bars, 4 blocks of 7 days, half-months of
+// the current and two previous months, current and five previous months.
+const REPAIR_DASHBOARD_RANGES = { WEEKLY: 'weekly', MONTHLY: 'monthly', THREE_MONTHS: '3m', SIX_MONTHS: '6m' }
+const REPAIR_DASHBOARD_HBM_MODEL = 'hbm'
+// A WO whose model cannot be told; it still counts in Lab Total.
+const REPAIR_DASHBOARD_UNKNOWN_MODEL = 'unknown'
+// Spare-part (type 4) WOs count under the miner model of the part's brand,
+// keyed by the lower-case brand code of the part code (PS-WM-...). The model
+// ids are copies of the device workers' own (miner-wm-m63spp is in
+// miningos-wrk-miner-whatsminer workers/lib/constants.js); keep them in step.
+const REPAIR_DASHBOARD_BRAND_MINER_MODELS = { wm: 'miner-wm-m63spp' }
+const WORK_ORDER_CONFIRMED_ISSUE_KEYS = WORK_ORDER_CONFIRMED_ISSUES.flatMap(parent => parent.subs.map(sub => sub.key))
+// Suffix the UI puts on part-repair action batches, whose batch UID is the WO id.
+const WORK_ORDER_REPAIR_BATCH_SUFFIX = 'repair'
 const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller']
 const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'acme.container', 'scrapped', 'disposed', 'unknown']
 const MINER_ROOM_LOCATION = 'miner.room'
@@ -86,18 +152,44 @@ const RACK_VALIDATION_ERRORS = [
   'ERR_WO_CLOSE_ISSUE_REQUIRED',
   'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED',
   'ERR_WO_CLOSE_REMARKS_REQUIRED',
-  'ERR_WO_LOCKED'
+  'ERR_WO_CONFIRMED_ISSUES_INVALID',
+  'ERR_WO_LOCKED',
+  'ERR_WO_LOCK_INVALID'
 ]
 const FILE_TYPES = { WORK_ORDER: 'work_order' }
 const WORK_ORDER_ACTION_WAIT_ATTEMPTS = 8
 const WORK_ORDER_ACTION_WAIT_MS = 1000
-const WORK_ORDER_FILE_MAX_BYTES_DEFAULT = 10 * 1024 * 1024
+const WORK_ORDER_FILE_MAX_BYTES_DEFAULT = 50 * 1024 * 1024
 const WORK_ORDER_FILE_COUNT_CAP_DEFAULT = 20
 const WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT = [
   'image/png', 'image/jpeg', 'image/webp', 'image/gif',
   'image/heic', 'image/heif',
-  'application/pdf', 'text/plain', 'text/csv', 'application/json'
+  'application/pdf', 'text/plain', 'text/csv', 'application/json',
+  'application/zip', 'application/x-zip-compressed',
+  'application/vnd.rar', 'application/x-rar-compressed',
+  'application/octet-stream'
 ]
+// Declared MIME -> the archive its content must be. null accepts any known
+// archive, since browsers often send application/octet-stream for .rar.
+// Mirrors the WO rack, which checks again and stores the detected MIME.
+const WORK_ORDER_FILE_ARCHIVE_MIMES = {
+  'application/zip': 'application/zip',
+  'application/x-zip-compressed': 'application/zip',
+  'application/vnd.rar': 'application/vnd.rar',
+  'application/x-rar-compressed': 'application/vnd.rar',
+  'application/octet-stream': null
+}
+const WORK_ORDER_FILE_ARCHIVE_SIGNATURES = [
+  { mime: 'application/zip', bytes: [0x50, 0x4b, 0x03, 0x04] },
+  { mime: 'application/zip', bytes: [0x50, 0x4b, 0x05, 0x06] },
+  { mime: 'application/vnd.rar', bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00] },
+  { mime: 'application/vnd.rar', bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00] }
+]
+// Files move to and from the WO rack in pieces of this size, so a 50 MiB
+// file never sits whole in app-node memory. The rack accepts up to 8 MiB.
+const WORK_ORDER_FILE_CHUNK_BYTES = 4 * 1024 * 1024
+const WORK_ORDER_FILE_CHUNK_ATTEMPTS = 4
+const WORK_ORDER_FILE_CHUNK_RETRY_DELAY_MS = 1000
 
 const AUTH_LEVELS = {
   READ: 'r',
@@ -275,7 +367,11 @@ const ENDPOINTS = {
   WORK_ORDER_CLOSE: '/auth/work-orders/:id/close',
   WORK_ORDER_CANCEL: '/auth/work-orders/:id/cancel',
   WORK_ORDER_REOPEN: '/auth/work-orders/:id/reopen',
+  WORK_ORDER_LOCK: '/auth/work-orders/:id/lock',
+  WORK_ORDER_UNLOCK: '/auth/work-orders/:id/unlock',
   WORK_ORDER_REPLACE_PART: '/auth/work-orders/:id/replace-part',
+  WORK_ORDER_REPAIR_DASHBOARD: '/auth/work-orders/repair-dashboard',
+  WORK_ORDER_CONFIRMED_ISSUES: '/auth/work-orders/confirmed-issues',
   // Spare Part endpoints
   SPARE_PARTS: '/auth/spare-parts',
   SPARE_PARTS_BATCH: '/auth/spare-parts/batch',
@@ -1093,6 +1189,15 @@ const MINER_DEFAULT_FIELDS = {
 const MINER_MAX_LIMIT = 200
 const MINER_DEFAULT_LIMIT = 50
 
+// A site runs far fewer pools than miners, so the default page is generous
+// enough that a client which sends no paging params sees the whole list.
+const POOL_MAX_LIMIT = 200
+const POOL_DEFAULT_LIMIT = 100
+
+// The fields a pools `search` matches: what the operator actually reads in the
+// pool column. `name` falls back to the pool type, `account` is the username.
+const POOL_SEARCH_FIELDS = ['name', 'account', 'pool']
+
 // Raw-doc projection for the container-scoped miners list. Matches the
 // fields the container view reads so the response stays lean.
 const CONTAINER_MINER_FIELDS = {
@@ -1606,6 +1711,9 @@ module.exports = {
   MINER_DEFAULT_FIELDS,
   MINER_MAX_LIMIT,
   MINER_DEFAULT_LIMIT,
+  POOL_MAX_LIMIT,
+  POOL_DEFAULT_LIMIT,
+  POOL_SEARCH_FIELDS,
   CONTAINER_MINER_FIELDS,
   COOLING_SYSTEM_PROJECTIONS,
   ENERGY_SYSTEM_PROJECTIONS,
@@ -1633,6 +1741,13 @@ module.exports = {
   RACK_VALIDATION_ERRORS,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_NOTE_KIND,
+  WORK_ORDER_CONFIRMED_ISSUES,
+  WORK_ORDER_CONFIRMED_ISSUE_KEYS,
+  REPAIR_DASHBOARD_RANGES,
+  REPAIR_DASHBOARD_HBM_MODEL,
+  REPAIR_DASHBOARD_UNKNOWN_MODEL,
+  REPAIR_DASHBOARD_BRAND_MINER_MODELS,
+  WORK_ORDER_REPAIR_BATCH_SUFFIX,
   WORK_ORDER_VALID_DEVICE_TYPES,
   MINER_LOCATIONS,
   MINER_ROOM_LOCATION,
@@ -1646,6 +1761,11 @@ module.exports = {
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
   WORK_ORDER_FILE_COUNT_CAP_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
+  WORK_ORDER_FILE_ARCHIVE_MIMES,
+  WORK_ORDER_FILE_ARCHIVE_SIGNATURES,
+  WORK_ORDER_FILE_CHUNK_BYTES,
+  WORK_ORDER_FILE_CHUNK_ATTEMPTS,
+  WORK_ORDER_FILE_CHUNK_RETRY_DELAY_MS,
   WORK_ORDER_EXPORT_FORMATS,
   RMA_COLUMNS,
   MINER_MODEL_DISPLAY_NAMES,

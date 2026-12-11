@@ -6,7 +6,7 @@ const {
   testHandlerFunctions,
   testOnRequestFunctions
 } = require('../helpers/routeTestHelpers')
-const { ENDPOINTS, HTTP_METHODS } = require('../../../workers/lib/constants')
+const { ENDPOINTS, HTTP_METHODS, AUTH_PERMISSIONS } = require('../../../workers/lib/constants')
 
 const ROUTES_PATH = '../../../workers/lib/server/routes/work.orders.routes'
 
@@ -29,12 +29,16 @@ test('work.orders.routes: registers every WO endpoint', (t) => {
     { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_REOPEN },
     { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_REPLACE_PART },
     { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_ASSIGN },
+    { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_LOCK },
+    { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_UNLOCK },
     { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_LOG },
     { method: HTTP_METHODS.POST, url: ENDPOINTS.WORK_ORDER_NOTES },
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_NOTES },
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT },
     { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_RMA },
-    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_BULK }
+    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_EXPORT_BULK },
+    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_CONFIRMED_ISSUES },
+    { method: HTTP_METHODS.GET, url: ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD }
   ]
   for (const e of expected) {
     const found = routes.find(r => r.method === e.method && r.url === e.url)
@@ -84,4 +88,29 @@ test('work.orders.routes: list cache key includes every filter shortcut', (t) =>
   }
 
   require.cache[require.resolve('../../../workers/lib/server/lib/routeHelpers')].exports.createCachedAuthRoute = orig
+})
+
+test('work.orders.routes: lock and unlock require work_order_lock at write level', async (t) => {
+  const checks = []
+  const ctx = {
+    conf: { ttl: 3600 },
+    authLib: {
+      resolveToken: async () => ({ userId: 'u1' }),
+      tokenHasPerms: async (token, write, perms) => {
+        checks.push({ write, perms })
+        return true
+      }
+    }
+  }
+  const routes = require(ROUTES_PATH)(ctx)
+  for (const url of [ENDPOINTS.WORK_ORDER_LOCK, ENDPOINTS.WORK_ORDER_UNLOCK]) {
+    const route = routes.find(r => r.method === HTTP_METHODS.POST && r.url === url)
+    const req = { method: 'POST', headers: { authorization: 'Bearer token' }, ip: '127.0.0.1', query: {} }
+    const rep = { status: () => { t.fail(`${url} should not be denied`); return rep }, send: () => rep }
+    await route.onRequest(req, rep)
+  }
+  t.alike(checks, [
+    { write: true, perms: [AUTH_PERMISSIONS.WORK_ORDER_LOCK] },
+    { write: true, perms: [AUTH_PERMISSIONS.WORK_ORDER_LOCK] }
+  ])
 })

@@ -22,7 +22,7 @@ It is honored on:
 - `/auth/metrics/downtime`
 - `/auth/pools/:pool/balance-history`
 - `/auth/metrics/hashrate`, only for the calendar-month rollup (`interval=1M` with no `groupBy` and no rack filter)
-- `/auth/export`, for date labels and invoicing buckets (defaults to `UTC` here, not the site zone)
+- `/auth/export`, for date labels and invoicing buckets (defaults to `UTC` here, not the site zone), except the `repair-dashboard` type below
 
 These routes reject it with `400 ERR_TIMEZONE_UNSUPPORTED`:
 
@@ -34,6 +34,7 @@ These routes reject it with `400 ERR_TIMEZONE_UNSUPPORTED`:
 - `/auth/tail-log`, `/auth/tail-log/multi`, `/auth/history-log`
 - `/auth/site/power-consumption`, `/auth/energy/forecast/history`, `/auth/energy/consumption`
 - `/auth/alerts/history`, `/auth/work-orders/:id/audit`
+- `/auth/work-orders/repair-dashboard`, and `/auth/export` with `type=repair-dashboard` (both cut days in the site zone)
 
 ```json
 { "statusCode": 400, "error": "Bad Request", "message": "ERR_TIMEZONE_UNSUPPORTED" }

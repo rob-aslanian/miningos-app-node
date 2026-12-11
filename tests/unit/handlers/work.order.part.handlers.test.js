@@ -324,7 +324,8 @@ test('change part: a failed lookup stops the request instead of guessing', async
     if (method === 'listThings' && ++reads === failOn) return [{ error: 'ERR_ORK_TIMEOUT' }]
     return request(method, ...rest)
   }
-  for (failOn = 1; failOn <= 3; failOn++) {
+  // Read 1 is updateWorkOrder's lock check; the part change's own reads follow.
+  for (failOn = 2; failOn <= 4; failOn++) {
     reads = 0
     await rejects(t, updateWorkOrder(flow.ctx, patch()), 'ERR_WO_PART_CHANGE_LOOKUP_FAILED', 503)
   }
@@ -364,11 +365,11 @@ test('change part: naming the same part is an ordinary update', async (t) => {
   }
 })
 
-test('change part: naming the same part on a locked work order is left to the rack', async (t) => {
+test('change part: naming the same part on a locked work order is refused up front', async (t) => {
   const things = [hbmWo({ locked: true }), oldHb()]
   const flow = buildHbmCtx({ things })
-  await updateWorkOrder(flow.ctx, patch({ deviceIdentifier: 'HB-OLD', deviceModel: 'A3197' }))
-  t.is(flow.updates().length, 1, 'the request goes to the rack, which owns the lock check')
+  await rejects(t, updateWorkOrder(flow.ctx, patch({ deviceIdentifier: 'HB-OLD', deviceModel: 'A3197' })), 'ERR_WO_LOCKED', 400)
+  t.is(flow.updates().length, 0, 'nothing is pushed to the rack')
 })
 
 test('change part: the type cannot be changed away from the part', async (t) => {
@@ -392,10 +393,10 @@ test('change part: work orders of other types pass through untouched', async (t)
   }
 })
 
-test('change part: an edit without device fields never reads the work order', async (t) => {
+test('change part: an edit without device fields only reads the work order for its lock', async (t) => {
   const flow = buildHbmCtx({ things: [hbmWo(), oldHb()] })
   await updateWorkOrder(flow.ctx, patch({ issue: 'reworded', info: { notes: 'n' } }))
-  t.alike(flow.calls.map(c => c.method), ['pushAction'])
+  t.alike(flow.calls.map(c => c.method), ['listThings', 'pushAction'])
   t.alike(flow.updates()[0].info, { issue: 'reworded', notes: 'n' })
 })
 

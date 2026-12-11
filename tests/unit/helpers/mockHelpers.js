@@ -165,7 +165,43 @@ const createRoutesForTest = (routesPath) => {
   return require(routesPath)(mockCtx)
 }
 
+// Loads a WO handler module against a copy of lib/work.orders that polls the
+// ork every 1ms, so a test can let assertActionsExecuted run out of attempts.
+function requireWithFastActionPolling (modulePath) {
+  const constants = require('../../../workers/lib/constants')
+  const libPath = require.resolve('../../../workers/lib/server/lib/work.orders')
+  const target = require.resolve(modulePath)
+  const waitMs = constants.WORK_ORDER_ACTION_WAIT_MS
+  const cached = { lib: require.cache[libPath], target: require.cache[target] }
+  constants.WORK_ORDER_ACTION_WAIT_MS = 1
+  delete require.cache[libPath]
+  delete require.cache[target]
+  try {
+    return require(target)
+  } finally {
+    constants.WORK_ORDER_ACTION_WAIT_MS = waitMs
+    require.cache[libPath] = cached.lib
+    require.cache[target] = cached.target
+  }
+}
+
+// The parts of a worker ctx cachedRoute reads: a 30s LRU (the default bucket)
+// backed by a Map, and the request queue.
+function createMockRouteCache () {
+  const store = new Map()
+  return {
+    lru_30s: {
+      get: (key) => store.get(key),
+      set: (key, value) => { store.set(key, value) },
+      cache: { get keys () { return [...store.keys()] }, remove: (key) => store.delete(key) }
+    },
+    queuedRequests: new Map()
+  }
+}
+
 module.exports = {
+  requireWithFastActionPolling,
+  createMockRouteCache,
   buildDataProxy,
   withDataProxy,
   createMockCtxWithOrks,

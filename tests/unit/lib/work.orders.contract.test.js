@@ -9,13 +9,16 @@ const {
   WORK_ORDER_HBM_DEVICE_TYPES,
   WORK_ORDER_VALID_DEVICE_TYPES,
   RACK_VALIDATION_ERRORS,
-  MINER_LOCATIONS
+  MINER_LOCATIONS,
+  WORK_ORDER_CONFIRMED_ISSUES,
+  WORK_ORDER_CONFIRMED_ISSUE_KEYS
 } = require('../../../workers/lib/constants')
 
 const ajv = new Ajv({ allErrors: true })
 const validateCreate = ajv.compile(schemas.create.body)
 const validateBatch = ajv.compile(schemas.createBatch.body)
 const validateList = ajv.compile(schemas.list.querystring)
+const validateUpdate = ajv.compile(schemas.update.body)
 
 const part = { deviceType: 'hashboard', deviceModel: 'A3197', deviceIdentifier: 'HB-1' }
 
@@ -61,4 +64,27 @@ test('contract: unknown work order types are still refused', (t) => {
   t.absent(validateCreate({ type: 0, ...part, issue: 'x' }))
   t.ok(validateList({ type: 5 }))
   t.absent(validateList({ type: 6 }))
+})
+
+test('contract: confirmed issue keys are the 15 subcategories, unique and prefixed by their parent', (t) => {
+  t.is(WORK_ORDER_CONFIRMED_ISSUE_KEYS.length, 15)
+  t.is(new Set(WORK_ORDER_CONFIRMED_ISSUE_KEYS).size, 15)
+  for (const parent of WORK_ORDER_CONFIRMED_ISSUES) {
+    t.ok(parent.subs.every(sub => sub.key.startsWith(`${parent.key}.`)), parent.key)
+  }
+})
+
+test('contract: the PATCH schema accepts confirmedIssues of known unique keys only', (t) => {
+  t.ok(validateUpdate({ confirmedIssues: ['hb_repair.i2c_bus', 'other.clarify_in_remarks'] }))
+  t.ok(validateUpdate({ confirmedIssues: [] }), 'empty passes here; the rack refuses it on a closed WO')
+  t.absent(validateUpdate({ confirmedIssues: ['hb_repair'] }), 'a parent key is not selectable')
+  t.absent(validateUpdate({ confirmedIssues: ['nope'] }))
+  t.absent(validateUpdate({ confirmedIssues: ['hb_repair.i2c_bus', 'hb_repair.i2c_bus'] }))
+  t.absent(validateUpdate({ confirmedIssues: 'hb_repair.i2c_bus' }))
+})
+
+test('contract: confirmed issue refusals from the rack map to a 400', (t) => {
+  for (const code of ['ERR_WO_CLOSE_ISSUE_REQUIRED', 'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED', 'ERR_WO_CLOSE_REMARKS_REQUIRED', 'ERR_WO_CONFIRMED_ISSUES_INVALID']) {
+    t.ok(RACK_VALIDATION_ERRORS.includes(code), code)
+  }
 })

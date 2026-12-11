@@ -10,7 +10,7 @@ const {
   WORK_ORDER_HBM_DEVICE_TYPES,
   SPARE_PART_INITIAL_LOCATION
 } = require('../../constants')
-const { getWorkOrderRackId } = require('../lib/work.orders')
+const { getWorkOrderRackId, loadWorkOrder, assertWorkOrderUnlocked } = require('../lib/work.orders')
 const { assertRegistrationsFit, seatOf, getHbmConfig, scopeClause, buildContainerView, MINER_PART_TAG } = require('../lib/hbm')
 
 function _partIdentifier (info) {
@@ -30,13 +30,6 @@ function _registerMove (partInfo) {
 
 function _pushErrors (results) {
   return (results || []).flatMap(r => r?.errors || [])
-}
-
-async function _loadWorkOrder (ctx, workOrderId) {
-  const results = await ctx.dataProxy.requestData('listThings', {
-    query: { id: workOrderId, type: WORK_ORDER_THING_TYPE }
-  })
-  return flattenRpcResults(results)[0] || null
 }
 
 async function _loadSparePart (ctx, partId) {
@@ -71,7 +64,7 @@ async function updateSparePart (ctx, req) {
   let replacedPart
   if (movesPart) {
     const [wo, p, rp] = await Promise.all([
-      _loadWorkOrder(ctx, workOrderId),
+      loadWorkOrder(ctx, workOrderId),
       _loadSparePart(ctx, id),
       isReplacement ? _loadSparePartByCode(ctx, replacesPartCode) : Promise.resolve(null)
     ])
@@ -80,6 +73,7 @@ async function updateSparePart (ctx, req) {
       err.statusCode = 400
       throw err
     }
+    assertWorkOrderUnlocked(wo)
     if (WORK_ORDER_TERMINAL_STATUSES.includes(wo.info?.status)) {
       const err = new Error('ERR_WO_INVALID_STATUS_TRANSITION')
       err.statusCode = 400
@@ -105,6 +99,10 @@ async function updateSparePart (ctx, req) {
     workOrderCode = wo.code
     part = p
     replacedPart = rp
+  } else if (workOrderId) {
+    // Edits made on behalf of a WO (e.g. Edit Device Info) don't move the
+    // part, but a locked WO still freezes them.
+    assertWorkOrderUnlocked(await loadWorkOrder(ctx, workOrderId))
   }
 
   const { permissions } = await ctx.authLib.getTokenPerms(req._info.authToken)
@@ -158,7 +156,7 @@ async function updateSparePart (ctx, req) {
   }
 
   const woRackId = await getWorkOrderRackId(ctx)
-  const wo = await _loadWorkOrder(ctx, workOrderId)
+  const wo = await loadWorkOrder(ctx, workOrderId)
   const currentMoves = Array.isArray(wo?.info?.partsMoves) ? wo.info.partsMoves : []
 
   const woResults = await ctx.dataProxy.requestData('pushAction', {

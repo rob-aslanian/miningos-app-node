@@ -96,6 +96,16 @@ const localMonthStartTs = (year, month, timeZone) => {
   return settled === zoneOffsetMs(wallClock, zone) ? asTs : wallClock - settled
 }
 
+// First instant of the local day year-month-day in `timeZone`. `month` is 1-based.
+// Days and months out of range roll over, as with Date.UTC, so day 0 is the
+// previous month's last day. Local noon is always inside the day, whatever the
+// DST shift.
+const localDateStart = (year, month, day, timeZone) => {
+  const zone = requireZone(timeZone, 'localDateStart')
+  const noon = Date.UTC(year, month - 1, day, 12)
+  return localDayStart(noon - zoneOffsetMs(noon, zone), zone)
+}
+
 const localYearStart = (year, timeZone) => localMonthStartTs(year, 1, timeZone)
 
 // Monday-start local week (in `timeZone`) containing `ts`. Finance and pools both
@@ -229,6 +239,8 @@ module.exports = {
   nextLocalDayStart,
   localWeekStart,
   localMonthStartTs,
+  localDateStart,
+  localDateParts,
   convertMsToSeconds,
   aggregateByPeriod,
   requireZone

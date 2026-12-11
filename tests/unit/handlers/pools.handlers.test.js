@@ -1,7 +1,7 @@
 'use strict'
 
 const test = require('brittle')
-const { RPC_METHODS, WORKER_TYPES, MINER_CATEGORIES } = require('../../../workers/lib/constants')
+const { RPC_METHODS, WORKER_TYPES, MINER_CATEGORIES, POOL_MAX_LIMIT } = require('../../../workers/lib/constants')
 const {
   getPools,
   flattenPoolStats,
@@ -80,6 +80,102 @@ test('getPools - empty ork results', async (t) => {
   t.ok(result.pools, 'should return pools array')
   t.is(result.pools.length, 0, 'pools should be empty')
   t.is(result.summary.poolCount, 0, 'pool count should be 0')
+  t.pass()
+})
+
+// --- getPools: search / offset / limit / total ---
+
+const poolsCtx = (count) => withDataProxy({
+  conf: { orks: [{ rpcPublicKey: 'key1' }] },
+  net_r0: {
+    jRequest: async () => [{
+      ts: '1770000000000',
+      stats: Array.from({ length: count }, (_, i) => ({
+        poolType: i % 2 === 0 ? 'f2pool' : 'ocean',
+        username: `user${String(i + 1).padStart(2, '0')}`,
+        hashrate: 1000 * (i + 1),
+        worker_count: i + 1,
+        balance: i
+      }))
+    }]
+  }
+})
+
+test('getPools - reports the matched total alongside the page', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { offset: 0, limit: 5 } }, {})
+  t.is(result.pools.length, 5, 'returns one page')
+  t.is(result.total, 12, 'total counts every match, not the page')
+  t.is(result.offset, 0)
+  t.is(result.limit, 5)
+  t.is(result.hasMore, true)
+  t.pass()
+})
+
+test('getPools - offset selects a later page', async (t) => {
+  const first = await getPools(poolsCtx(12), { query: { offset: 0, limit: 5 } }, {})
+  const second = await getPools(poolsCtx(12), { query: { offset: 5, limit: 5 } }, {})
+  const last = await getPools(poolsCtx(12), { query: { offset: 10, limit: 5 } }, {})
+
+  t.is(second.pools.length, 5)
+  t.is(last.pools.length, 2, 'final page is short')
+  t.is(last.hasMore, false)
+  t.absent(
+    first.pools.some(p => second.pools.some(q => q.account === p.account)),
+    'pages do not overlap'
+  )
+  t.pass()
+})
+
+test('getPools - search narrows on the account the operator reads', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { search: 'user03' } }, {})
+  t.is(result.total, 1)
+  t.is(result.pools[0].account, 'user03')
+  t.pass()
+})
+
+test('getPools - search is case-insensitive and matches the pool type', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { search: 'OCEAN' } }, {})
+  t.is(result.total, 6, 'matches every ocean pool regardless of case')
+  t.ok(result.pools.every(p => p.pool === 'ocean'))
+  t.pass()
+})
+
+test('getPools - search escapes regex metacharacters', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { search: 'user.1' } }, {})
+  t.is(result.total, 0, 'the dot is a literal, not a wildcard')
+  t.pass()
+})
+
+test('getPools - total reflects the search, the summary stays site-wide', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { search: 'ocean', limit: 2 } }, {})
+  t.is(result.total, 6, 'total is the matched count')
+  t.is(result.pools.length, 2, 'limit still applies')
+  t.is(result.summary.poolCount, 12, 'summary covers every pool, not the filtered page')
+  t.pass()
+})
+
+test('getPools - a client that sends no paging params still gets the list', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: {} }, {})
+  t.is(result.pools.length, 12, 'unchanged for an older client')
+  t.is(result.total, 12)
+  t.is(result.hasMore, false)
+  t.pass()
+})
+
+test('getPools - limit is clamped to the maximum', async (t) => {
+  const result = await getPools(poolsCtx(12), { query: { limit: 9999 } }, {})
+  t.is(result.limit, POOL_MAX_LIMIT, 'an oversized limit is clamped')
+  t.pass()
+})
+
+test('getPools - search applies on top of the structured filter', async (t) => {
+  const result = await getPools(
+    poolsCtx(12),
+    { query: { query: JSON.stringify({ pool: 'ocean' }), search: 'user04' } },
+    {}
+  )
+  t.is(result.total, 1, 'both narrow the list')
+  t.is(result.pools[0].account, 'user04')
   t.pass()
 })
 

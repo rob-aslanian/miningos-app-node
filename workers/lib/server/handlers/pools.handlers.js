@@ -5,7 +5,10 @@ const {
   RPC_METHODS,
   WORKER_TYPES,
   MINERPOOL_EXT_DATA_KEYS,
-  MINER_FIELD_MAP
+  MINER_FIELD_MAP,
+  POOL_DEFAULT_LIMIT,
+  POOL_MAX_LIMIT,
+  POOL_SEARCH_FIELDS
 } = require('../../constants')
 const {
   parseJsonQueryParam,
@@ -19,11 +22,15 @@ const {
   localMonthStartTs,
   localMonthKey
 } = require('../../metrics.utils')
+const { buildSearchQuery } = require('../lib/queryUtils')
 
 async function getPools (ctx, req) {
   const filter = req.query.query ? parseJsonQueryParam(req.query.query, 'ERR_QUERY_INVALID_JSON') : null
   const sort = req.query.sort ? parseJsonQueryParam(req.query.sort, 'ERR_SORT_INVALID_JSON') : null
   const fields = req.query.fields ? parseJsonQueryParam(req.query.fields, 'ERR_FIELDS_INVALID_JSON') : null
+  const search = typeof req.query.search === 'string' ? req.query.search.trim() : ''
+  const offset = req.query.offset || 0
+  const limit = Math.min(req.query.limit || POOL_DEFAULT_LIMIT, POOL_MAX_LIMIT)
 
   const statsResults = await ctx.dataProxy.requestDataMap(RPC_METHODS.GET_WRK_EXT_DATA, {
     type: 'minerpool',
@@ -32,14 +39,29 @@ async function getPools (ctx, req) {
 
   const pools = flattenPoolStats(statsResults)
 
-  const query = new mingo.Query(filter || {})
+  // `search` narrows on what the operator reads in the pool column; `query` is
+  // the structured filter. Both apply, so a search within a filter still works.
+  const criteria = search
+    ? { $and: [filter || {}, buildSearchQuery(search, POOL_SEARCH_FIELDS)] }
+    : (filter || {})
+
+  const query = new mingo.Query(criteria)
   let cursor = query.find(pools, fields || {})
   if (sort) cursor = cursor.sort(sort)
-  const result = cursor.all()
+  const matched = cursor.all()
 
+  // The summary is a site-wide figure, so it is deliberately calculated over
+  // every pool rather than over the filtered page.
   const summary = calculatePoolsSummary(pools)
 
-  return { pools: result, summary }
+  return {
+    pools: matched.slice(offset, offset + limit),
+    summary,
+    total: matched.length,
+    offset,
+    limit,
+    hasMore: offset + limit < matched.length
+  }
 }
 
 function flattenPoolStats (results) {

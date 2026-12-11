@@ -3,6 +3,9 @@
 const {
   WORK_ORDER_TYPES,
   WORK_ORDER_REPAIR_TYPES,
+  WORK_ORDER_CONFIRMED_ISSUES,
+  WORK_ORDER_CONFIRMED_ISSUE_KEYS,
+  REPAIR_DASHBOARD_RANGES,
 } = require("../../constants");
 
 const types = { type: "integer", enum: Object.values(WORK_ORDER_TYPES) };
@@ -153,6 +156,11 @@ const update = {
       deviceIdentifier: { type: "string", minLength: 1, maxLength: 200 },
       assignedTo: { type: ["string", "null"], maxLength: 200 },
       finalResult: { type: ["string", "null"], maxLength: 4000 },
+      confirmedIssues: {
+        type: "array",
+        uniqueItems: true,
+        items: { type: "string", enum: WORK_ORDER_CONFIRMED_ISSUE_KEYS },
+      },
       warranty,
       info: {
         type: "object",
@@ -245,6 +253,10 @@ const assign = {
   },
 };
 
+const lock = {
+  params: byId.params,
+};
+
 const log = {
   params: byId.params,
   body: {
@@ -307,7 +319,26 @@ const exportBulk = {
   querystring: idsQuerystring(8000),
 };
 
+const repairDashboard = {
+  querystring: {
+    type: "object",
+    required: ["range"],
+    additionalProperties: false,
+    properties: {
+      range: { type: "string", enum: Object.values(REPAIR_DASHBOARD_RANGES) },
+      end: { type: "integer", minimum: 0 },
+      model: { type: "string", minLength: 1, maxLength: 200 },
+      parent: {
+        type: "string",
+        enum: WORK_ORDER_CONFIRMED_ISSUES.map((parent) => parent.key),
+      },
+      sub: { type: "string", enum: WORK_ORDER_CONFIRMED_ISSUE_KEYS },
+    },
+  },
+};
+
 module.exports = {
+  repairDashboard,
   create,
   createBatch,
   list,
@@ -318,6 +349,7 @@ module.exports = {
   reopen,
   replacePart,
   assign,
+  lock,
   audit,
   log,
   notesAppend,
