@@ -23,6 +23,33 @@ async function getWorkOrderRackId (ctx) {
   return rack.id
 }
 
+async function loadWorkOrder (ctx, id) {
+  const results = await ctx.dataProxy.requestData('listThings', {
+    query: { id, type: WORK_ORDER_THING_TYPE }
+  })
+  return flattenRpcResults(results)[0] || null
+}
+
+// The WO rack rejects every write on a locked WO, but WO writes are queued
+// actions, so its refusal only shows up after the request returns. Checking
+// here answers the caller up front and stops multi-step flows (part moves
+// followed by a WO write) before their first side effect.
+function assertWorkOrderUnlocked (wo) {
+  if (wo?.info?.locked !== true) return
+  const err = new Error('ERR_WO_LOCKED')
+  err.statusCode = 400
+  throw err
+}
+
+// WOs stored before the lock existed carry none of the lock fields.
+function withLockFields (wo) {
+  if (!wo?.info) return wo
+  wo.info.locked = wo.info.locked === true
+  wo.info.lockedBy = wo.info.lockedBy ?? null
+  wo.info.lockedAt = wo.info.lockedAt ?? null
+  return wo
+}
+
 async function submitWorkOrderAction (ctx, req, action, paramObj, rackId, opts = {}) {
   rackId = rackId || await getWorkOrderRackId(ctx)
   const { permissions } = await ctx.authLib.getTokenPerms(req._info.authToken)
@@ -77,13 +104,6 @@ function _rackFailure (errCode, errors) {
 function assertActionApplied (results, errCode) {
   const errors = (results || []).flatMap(r => r?.errors || [])
   if (errors.length) throw _rackFailure(errCode, errors)
-}
-
-function assertWorkOrderUnlocked (wo) {
-  if (wo?.info?.locked !== true) return
-  const err = new Error('ERR_WO_LOCKED')
-  err.statusCode = 400
-  throw err
 }
 
 async function _loadActions (ctx, ids) {
@@ -143,10 +163,12 @@ async function withWorkOrderBusy (ctx, woId, errCode, run) {
 
 module.exports = {
   getWorkOrderRackId,
+  loadWorkOrder,
+  assertWorkOrderUnlocked,
+  withLockFields,
   submitWorkOrderAction,
   assertActionApplied,
   assertActionsExecuted,
-  assertWorkOrderUnlocked,
   updateThingConfirmed,
   withWorkOrderBusy
 }

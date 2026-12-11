@@ -5,8 +5,7 @@ const {
   getWorkOrderRackId,
   submitWorkOrderAction,
   assertActionApplied,
-  assertActionsExecuted,
-  assertWorkOrderUnlocked
+  assertActionsExecuted
 } = require('../../../workers/lib/server/lib/work.orders')
 const { RACK_VALIDATION_ERRORS } = require('../../../workers/lib/constants')
 
@@ -166,6 +165,32 @@ test('submitWorkOrderAction - throws ERR_WORK_ORDER_RACK_NOT_FOUND when no WO ra
   )
 })
 
+test('assertWorkOrderUnlocked - throws a 400 ERR_WO_LOCKED only for a locked WO', (t) => {
+  const { assertWorkOrderUnlocked } = require('../../../workers/lib/server/lib/work.orders')
+  const err = (() => { try { assertWorkOrderUnlocked({ info: { locked: true } }) } catch (e) { return e } })()
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.is(err.statusCode, 400)
+  for (const wo of [null, undefined, {}, { info: {} }, { info: { locked: false } }, { info: { locked: 'true' } }]) {
+    assertWorkOrderUnlocked(wo)
+  }
+  t.pass('missing, legacy and unlocked WOs pass')
+})
+
+test('withLockFields - defaults missing lock fields and keeps stored ones', (t) => {
+  const { withLockFields } = require('../../../workers/lib/server/lib/work.orders')
+  t.alike(withLockFields({ info: {} }).info, { locked: false, lockedBy: null, lockedAt: null })
+  t.alike(withLockFields({ info: { locked: true, lockedBy: 'm', lockedAt: 5 } }).info, { locked: true, lockedBy: 'm', lockedAt: 5 })
+  t.is(withLockFields(null), null)
+})
+
+test('loadWorkOrder - looks the WO up by id and type', async (t) => {
+  const { loadWorkOrder } = require('../../../workers/lib/server/lib/work.orders')
+  let query
+  const ctx = { dataProxy: { requestData: async (_m, p) => { query = p.query; return [[{ id: 'wo-1' }]] } } }
+  t.alike(await loadWorkOrder(ctx, 'wo-1'), { id: 'wo-1' })
+  t.alike(query, { id: 'wo-1', type: 'inventory-work_order' })
+})
+
 function thrown (fn) {
   try {
     fn()
@@ -230,18 +255,6 @@ test('assertActionsExecuted - keeps the wrapped 409 for other rack errors and pa
   }
   await assertActionsExecuted(actionsCtx([doneWith()]), { _woActionIds: [7] }, 'ERR_WO_DEVICE_UPDATE_FAILED')
   t.pass('a clean action resolves')
-})
-
-test('assertWorkOrderUnlocked - lets an unlocked or unknown work order through', (t) => {
-  for (const wo of [undefined, null, {}, { info: {} }, { info: { locked: false } }, { info: { locked: null } }]) {
-    t.is(thrown(() => assertWorkOrderUnlocked(wo)), null)
-  }
-})
-
-test('assertWorkOrderUnlocked - refuses a locked work order with a 400', (t) => {
-  const err = thrown(() => assertWorkOrderUnlocked({ id: 'wo-1', info: { locked: true } }))
-  t.is(err.message, 'ERR_WO_LOCKED')
-  t.is(err.statusCode, 400)
 })
 
 function loadWithFastPolling () {

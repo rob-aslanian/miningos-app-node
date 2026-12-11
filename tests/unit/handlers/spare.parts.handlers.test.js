@@ -668,3 +668,38 @@ test('handlers: getRepairHistory returns moves matching part id, newest first', 
   t.is(out.data[1].ts, 100)
   t.is(out.data[1].workOrderCode, 'IVI-2-0001')
 })
+
+const LOCKED_WO = { ...OPEN_WO, info: { ...OPEN_WO.info, locked: true } }
+
+test('handlers: updateSparePart 400s ERR_WO_LOCKED when moving a part on behalf of a locked WO', async (t) => {
+  const { ctx, pushed } = buildCtx({ wo: LOCKED_WO })
+  const err = await handlers.updateSparePart(ctx, {
+    ...userMeta(),
+    params: { id: PART.id },
+    body: { rackId: PART_RACK, workOrderId: 'wo-1', info: { location: 'site.lab' } }
+  }).catch(e => e)
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.is(err.statusCode, 400)
+  t.is(pushed.length, 0, 'part untouched')
+})
+
+test('handlers: updateSparePart 400s ERR_WO_LOCKED on a non-move edit that names a locked WO', async (t) => {
+  const { ctx, pushed } = buildCtx({ wo: LOCKED_WO })
+  const err = await handlers.updateSparePart(ctx, {
+    ...userMeta(),
+    params: { id: PART.id },
+    body: { rackId: PART_RACK, workOrderId: 'wo-1', info: { parentDeviceId: 'miner-1' } }
+  }).catch(e => e)
+  t.is(err.message, 'ERR_WO_LOCKED')
+  t.is(pushed.length, 0)
+})
+
+test('handlers: updateSparePart lets a non-move edit naming an unlocked WO through', async (t) => {
+  const { ctx, pushed } = buildCtx()
+  await handlers.updateSparePart(ctx, {
+    ...userMeta(),
+    params: { id: PART.id },
+    body: { rackId: PART_RACK, workOrderId: 'wo-1', info: { parentDeviceId: 'miner-1' } }
+  })
+  t.is(pushed.length, 1)
+})

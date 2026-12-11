@@ -34,6 +34,26 @@ test('createAuthHandler - calls handler and sends 200', async (t) => {
   t.pass()
 })
 
+test('createAuthHandler - sends a streamed result in full', async (t) => {
+  const Fastify = require('fastify')
+  const { Readable } = require('node:stream')
+  const body = Buffer.concat([Buffer.alloc(5, 1), Buffer.alloc(5, 2)])
+
+  const app = Fastify()
+  t.teardown(() => app.close())
+  app.get('/file', createAuthHandler({}, async (ctx, req, rep) => {
+    rep.header('content-length', body.length)
+    return Readable.from((async function * () {
+      yield body.subarray(0, 5)
+      yield body.subarray(5)
+    })(), { objectMode: false })
+  }))
+
+  const res = await app.inject({ method: 'GET', url: '/file' })
+  t.is(res.statusCode, 200)
+  t.ok(res.rawPayload.equals(body), 'should send every streamed byte')
+})
+
 test('createAuthOnRequest - calls authCheck', async (t) => {
   const mockCtx = {
     noAuth: false,

@@ -1160,3 +1160,176 @@ test('cancelActionsBatch - handles errors', async (t) => {
 
   t.pass()
 })
+
+function lockActionsCtx ({ wos = [], canLock = false, woRack = 'wo-rack' } = {}) {
+  const calls = []
+  const ctx = createMockCtxWithOrks([{ rpcPublicKey: 'key1' }], async (_key, method, payload) => {
+    calls.push({ method, payload })
+    if (method === 'listThings') {
+      const ids = payload.query?.id?.$in || []
+      return wos.filter(w => ids.includes(w.id))
+    }
+    if (method === 'listRacks') return woRack ? [{ id: woRack }] : []
+    return { id: 'new-action' }
+  })
+  ctx.authLib = {
+    getTokenPerms: async () => ({ write: true, permissions: ['inventory:rw', 'actions:rw'] }),
+    tokenHasPerms: async (_tok, write, perms) => canLock && write && perms.includes('work_order_lock')
+  }
+  const pushed = () => calls.filter(c => c.method === 'pushAction' || c.method === 'pushActionsBatch')
+  const lookups = () => calls.filter(c => c.method === 'listThings')
+  return { ctx, pushed, lookups }
+}
+
+const lockReq = (body) => ({
+  _info: { authToken: 'tok', user: { metadata: { email: 'tech@example.com' } } },
+  body
+})
+
+const LOCKED = { id: 'wo-1', type: 'inventory-work_order', info: { locked: true } }
+const UNLOCKED = { id: 'wo-2', type: 'inventory-work_order', info: { locked: false } }
+
+test('pushAction - refuses lock fields without work_order_lock, on any rack', async (t) => {
+  for (const info of [{ locked: true }, { locked: false }, { lockedBy: 'x' }, { lockedAt: 1 }]) {
+    const { ctx, pushed } = lockActionsCtx()
+    const err = await pushAction(ctx, lockReq({
+      query: { rack: 'any-rack' },
+      action: 'updateThing',
+      params: [{ rackId: 'any-rack', id: 'wo-1', info }]
+    })).catch(e => e)
+    t.is(err?.message, 'ERR_AUTH_FAIL_NO_PERMS', JSON.stringify(info))
+    t.is(err?.statusCode, 401)
+    t.is(pushed().length, 0, 'nothing pushed')
+  }
+})
+
+test('pushAction - lets a work_order_lock holder send lock fields', async (t) => {
+  const { ctx, pushed } = lockActionsCtx({ canLock: true, wos: [LOCKED] })
+  await pushAction(ctx, lockReq({
+    query: { rack: 'wo-rack' },
+    action: 'updateThing',
+    params: [{ rackId: 'wo-rack', id: 'wo-1', info: { locked: false } }]
+  }))
+  t.is(pushed().length, 1)
+})
+
+test('pushAction - refuses a part write made on behalf of a locked WO', async (t) => {
+  for (const param of [
+    { rackId: 'part-rack', id: 'p-1', info: { status: 'faulty', workOrderId: 'wo-1' } },
+    { rackId: 'part-rack', id: 'p-1', workOrderId: 'wo-1', info: { status: 'faulty' } }
+  ]) {
+    const { ctx, pushed } = lockActionsCtx({ wos: [LOCKED] })
+    const err = await pushAction(ctx, lockReq({ query: { rack: 'part-rack' }, action: 'updateThing', params: [param] })).catch(e => e)
+    t.is(err?.message, 'ERR_WO_LOCKED')
+    t.is(err?.statusCode, 400)
+    t.is(pushed().length, 0)
+  }
+
+  const ok = lockActionsCtx({ wos: [LOCKED, UNLOCKED] })
+  await pushAction(ok.ctx, lockReq({
+    query: { rack: 'part-rack' },
+    action: 'updateThing',
+    params: [{ rackId: 'part-rack', id: 'p-1', info: { workOrderId: 'wo-2' } }]
+  }))
+  t.is(ok.pushed().length, 1, 'an unlocked WO lets the write through')
+})
+
+test('pushAction - refuses registering a part on behalf of a locked WO', async (t) => {
+  const register = (workOrderId) => lockReq({
+    query: { rack: 'part-rack' },
+    action: 'registerThing',
+    params: [{ rackId: 'part-rack', info: { serialNum: 'SN', workOrderId } }]
+  })
+
+  const { ctx, pushed } = lockActionsCtx({ wos: [LOCKED] })
+  const err = await pushAction(ctx, register('wo-1')).catch(e => e)
+  t.is(err?.message, 'ERR_WO_LOCKED')
+  t.is(pushed().length, 0)
+
+  const ok = lockActionsCtx({ wos: [UNLOCKED] })
+  await pushAction(ok.ctx, register('wo-2'))
+  t.is(ok.pushed().length, 1, 'an unlocked WO lets the registration through')
+})
+
+test('pushAction - leaves lock fields on a registerThing to the rack', async (t) => {
+  const { ctx, pushed } = lockActionsCtx()
+  await pushAction(ctx, lockReq({
+    query: { rack: 'wo-rack' },
+    action: 'registerThing',
+    params: [{ rackId: 'wo-rack', info: { locked: false } }]
+  }))
+  t.is(pushed().length, 1, 'no work_order_lock needed; the WO rack creates WOs unlocked')
+})
+
+test('pushAction - refuses an update of a locked WO itself, except a lock-only unlock', async (t) => {
+  const update = (info) => lockReq({ query: { rack: 'wo-rack' }, action: 'updateThing', params: [{ rackId: 'wo-rack', id: 'wo-1', info }] })
+
+  for (const info of [{ issue: 'x' }, { status: 'closed' }, { locked: false, issue: 'x' }]) {
+    const { ctx, pushed } = lockActionsCtx({ canLock: true, wos: [LOCKED] })
+    const err = await pushAction(ctx, update(info)).catch(e => e)
+    t.is(err?.message, 'ERR_WO_LOCKED', JSON.stringify(info))
+    t.is(err?.statusCode, 400)
+    t.is(pushed().length, 0)
+  }
+
+  const unlock = lockActionsCtx({ canLock: true, wos: [LOCKED] })
+  await pushAction(unlock.ctx, update({ locked: false }))
+  t.is(unlock.lookups().length, 0, 'a lock-only update is left to the rack')
+  t.is(unlock.pushed().length, 1)
+
+  const open = lockActionsCtx({ wos: [UNLOCKED] })
+  await pushAction(open.ctx, lockReq({ query: { rack: 'wo-rack' }, action: 'updateThing', params: [{ rackId: 'wo-rack', id: 'wo-2', info: { issue: 'x' } }] }))
+  t.is(open.pushed().length, 1, 'an unlocked WO takes the update')
+})
+
+test('pushAction - an update on another rack, or with no WO rack deployed, looks up no WO', async (t) => {
+  const other = lockActionsCtx({ wos: [LOCKED] })
+  await pushAction(other.ctx, lockReq({ query: { rack: 'miner-rack' }, action: 'updateThing', params: [{ rackId: 'miner-rack', id: 'wo-1', info: { comment: 'x' } }] }))
+  t.is(other.lookups().length, 0)
+  t.is(other.pushed().length, 1)
+
+  const noInventory = lockActionsCtx({ woRack: null })
+  await pushAction(noInventory.ctx, lockReq({ query: { rack: 'miner-rack' }, action: 'updateThing', params: [{ rackId: 'miner-rack', id: 'm-1', info: { comment: 'x' } }] }))
+  t.is(noInventory.pushed().length, 1, 'a site without the WO rack still takes generic updates')
+})
+
+test('pushAction - skips the WO lookup for writes that name no WO and for other actions', async (t) => {
+  const { ctx, pushed, lookups } = lockActionsCtx()
+  await pushAction(ctx, lockReq({ query: { rack: 'r' }, action: 'updateThing', params: [{ rackId: 'r', id: 'm-1', info: { comment: 'x' } }] }))
+  await pushAction(ctx, lockReq({ query: { rack: 'r' }, action: 'reboot', params: [{ info: { locked: true, workOrderId: 'wo-1' } }] }))
+  t.is(lookups().length, 0)
+  t.is(pushed().length, 2)
+})
+
+test('pushActionsBatch - refuses a repair batch whose UID is a locked WO', async (t) => {
+  const part = { query: { rack: 'part-rack' }, action: 'updateThing', params: [{ rackId: 'part-rack', id: 'p-1', info: { serialNum: 'SN' } }] }
+
+  const locked = lockActionsCtx({ wos: [LOCKED] })
+  const err = await pushActionsBatch(locked.ctx, lockReq({ batchActionsPayload: [part], batchActionUID: 'wo-1', suffix: 'repair' })).catch(e => e)
+  t.is(err?.message, 'ERR_WO_LOCKED')
+  t.is(locked.pushed().length, 0)
+
+  const other = lockActionsCtx({ wos: [LOCKED] })
+  await pushActionsBatch(other.ctx, lockReq({ batchActionsPayload: [part], batchActionUID: 'wo-1' }))
+  t.is(other.lookups().length, 0, 'the UID only names a WO on repair batches')
+  t.is(other.pushed().length, 1)
+})
+
+test('pushActionsBatch - applies the lock rules to every entry', async (t) => {
+  const entries = [
+    { query: { rack: 'r' }, action: 'updateThing', params: [{ rackId: 'r', id: 'p-1', info: { workOrderId: 'wo-2' } }] },
+    { query: { rack: 'r' }, action: 'updateThing', params: [{ rackId: 'r', id: 'p-2', info: { workOrderId: 'wo-1' } }] }
+  ]
+  const { ctx, pushed, lookups } = lockActionsCtx({ wos: [LOCKED, UNLOCKED] })
+  const err = await pushActionsBatch(ctx, lockReq({ batchActionsPayload: entries, batchActionUID: 'b-1' })).catch(e => e)
+  t.is(err?.message, 'ERR_WO_LOCKED')
+  t.is(lookups().length, 1, 'one lookup for the whole batch')
+  t.is(pushed().length, 0)
+
+  const lockOnly = lockActionsCtx()
+  const permErr = await pushActionsBatch(lockOnly.ctx, lockReq({
+    batchActionsPayload: [{ query: { rack: 'r' }, action: 'updateThing', params: [{ rackId: 'r', id: 'wo-1', info: { locked: false } }] }],
+    batchActionUID: 'b-2'
+  })).catch(e => e)
+  t.is(permErr?.message, 'ERR_AUTH_FAIL_NO_PERMS')
+})

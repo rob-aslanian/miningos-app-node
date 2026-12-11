@@ -1,8 +1,74 @@
 'use strict'
 
-const { parseJsonQueryParam } = require('../../utils')
-const { ACTIONS_MAX_QUERIES, POOL_PROTOCOL } = require('../../constants')
+const { parseJsonQueryParam, flattenRpcResults } = require('../../utils')
+const {
+  ACTIONS_MAX_QUERIES,
+  POOL_PROTOCOL,
+  AUTH_PERMISSIONS,
+  WORK_ORDER_THING_TYPE,
+  WORK_ORDER_REPAIR_BATCH_SUFFIX
+} = require('../../constants')
 const { detectPayloadFormat, peekFirstChunk, prependChunk } = require('../lib/payloadFormat')
+const { assertWorkOrderUnlocked, getWorkOrderRackId } = require('../lib/work.orders')
+
+const THING_WRITE_ACTIONS = new Set(['registerThing', 'updateThing'])
+const LOCK_FIELD_ACTIONS = new Set(['updateThing'])
+const WO_LOCK_FIELDS = ['locked', 'lockedBy', 'lockedAt']
+
+const _writeParams = (actions, names) => actions
+  .filter(a => names.has(a?.action) && Array.isArray(a.params))
+  .flatMap(a => a.params)
+  .filter(p => p && typeof p === 'object')
+
+const _isLockOnlyUpdate = (p) => Object.hasOwn(p.info || {}, 'locked') &&
+  Object.keys(p.info).every(k => WO_LOCK_FIELDS.includes(k))
+
+// A site without the inventory workers has no WO rack, and so no WO to check.
+async function _workOrderRackIdOrNull (ctx) {
+  try {
+    return await getWorkOrderRackId(ctx)
+  } catch (err) {
+    if (err.message === 'ERR_WORK_ORDER_RACK_NOT_FOUND') return null
+    throw err
+  }
+}
+
+// The WO rack has no notion of roles, so who may flip a lock is decided here:
+// only work_order_lock holders may send the lock fields in an updateThing, on
+// any rack. A registerThing needs no such check, since the WO rack creates
+// every WO unlocked whatever the caller sends. Part racks know nothing of the
+// lock either, so a part registered or updated on behalf of a locked WO is
+// refused here too. Such a write names its WO in workOrderId; the UI's repair
+// batches also carry it as the batch UID. An update of the WO itself names it
+// in id on the WO rack; a lock-only update is left to the rack, since it is
+// the one write a locked WO takes (as an unlock).
+async function _assertWorkOrderLockRules (ctx, req, actions, repairWorkOrderId = null) {
+  const params = _writeParams(actions, THING_WRITE_ACTIONS)
+  const updates = _writeParams(actions, LOCK_FIELD_ACTIONS)
+
+  if (updates.some(p => WO_LOCK_FIELDS.some(f => Object.hasOwn(p.info || {}, f)))) {
+    const allowed = await ctx.authLib.tokenHasPerms(req._info.authToken, true, [AUTH_PERMISSIONS.WORK_ORDER_LOCK])
+    if (!allowed) {
+      const err = new Error('ERR_AUTH_FAIL_NO_PERMS')
+      err.statusCode = 401
+      throw err
+    }
+  }
+
+  const woIds = new Set(params.flatMap(p => [p.workOrderId, p.info?.workOrderId]))
+  const woUpdates = updates.filter(p => p.id && !_isLockOnlyUpdate(p))
+  const woRackId = woUpdates.length ? await _workOrderRackIdOrNull(ctx) : null
+  for (const p of woUpdates) if (p.rackId === woRackId) woIds.add(p.id)
+  if (repairWorkOrderId) woIds.add(repairWorkOrderId)
+  const ids = [...woIds].filter(id => typeof id === 'string' && id)
+  if (!ids.length) return
+
+  const results = await ctx.dataProxy.requestData('listThings', {
+    query: { type: WORK_ORDER_THING_TYPE, id: { $in: ids } },
+    limit: ids.length
+  })
+  flattenRpcResults(results).forEach(assertWorkOrderUnlocked)
+}
 
 async function queryActionsBatch (ctx, req) {
   const payload = {
@@ -59,6 +125,12 @@ async function pushActionsBatch (ctx, req, rep) {
     if (!Array.isArray(req.body.batchActionsPayload)) {
       throw new Error('ERR_BATCH_ACTIONS_PAYLOAD_INVALID_ARRAY')
     }
+    await _assertWorkOrderLockRules(
+      ctx,
+      req,
+      req.body.batchActionsPayload,
+      req.body.suffix === WORK_ORDER_REPAIR_BATCH_SUFFIX ? req.body.batchActionUID : null
+    )
   }
 
   const payload = {
@@ -166,6 +238,8 @@ async function pushAction (ctx, req) {
   if (!write) {
     throw new Error('ERR_WRITE_PERM_REQUIRED')
   }
+
+  await _assertWorkOrderLockRules(ctx, req, [req.body])
 
   const payload = {
     query: req.body.query,

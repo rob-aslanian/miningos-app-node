@@ -16,15 +16,19 @@ const {
   cancelWorkOrder,
   reopenWorkOrder,
   assignWorkOrder,
+  lockWorkOrder,
+  unlockWorkOrder,
   appendWorkLogEntry,
   appendWorkOrderNote,
   listWorkOrderNotes,
   getWorkOrderAudit,
   exportWorkOrder,
   exportWorkOrdersRma,
-  exportWorkOrdersBulk
+  exportWorkOrdersBulk,
+  getConfirmedIssues
 } = require('../handlers/work.orders.handlers')
 const { replaceWorkOrderPart } = require('../handlers/work.order.replace.handlers')
+const { getRepairDashboardRoute } = require('../handlers/repair.dashboard.handlers')
 const { createAuthRoute, createCachedAuthRoute, rejectTimezone } = require('../lib/routeHelpers')
 const { stableJsonString } = require('../../utils')
 
@@ -69,6 +73,20 @@ module.exports = (ctx) => [
       listWorkOrders,
       [AUTH_PERMISSIONS.WORK_ORDER]
     )
+  },
+  // Not cached as a whole: the rack read under it is cached per window and
+  // dropped on close, reopen and update (see getRepairDashboard).
+  {
+    method: HTTP_METHODS.GET,
+    url: ENDPOINTS.WORK_ORDER_REPAIR_DASHBOARD,
+    schema: schemas.repairDashboard,
+    preValidation: rejectTimezone(),
+    ...createAuthRoute(ctx, getRepairDashboardRoute, [AUTH_PERMISSIONS.REPAIR_DASHBOARD])
+  },
+  {
+    method: HTTP_METHODS.GET,
+    url: ENDPOINTS.WORK_ORDER_CONFIRMED_ISSUES,
+    ...createAuthRoute(ctx, getConfirmedIssues, [AUTH_PERMISSIONS.WORK_ORDER])
   },
   {
     method: HTTP_METHODS.GET,
@@ -124,6 +142,18 @@ module.exports = (ctx) => [
     url: ENDPOINTS.WORK_ORDER_ASSIGN,
     schema: schemas.assign,
     ...createAuthRoute(ctx, assignWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER])
+  },
+  {
+    method: HTTP_METHODS.POST,
+    url: ENDPOINTS.WORK_ORDER_LOCK,
+    schema: schemas.lock,
+    ...createAuthRoute(ctx, lockWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER_LOCK])
+  },
+  {
+    method: HTTP_METHODS.POST,
+    url: ENDPOINTS.WORK_ORDER_UNLOCK,
+    schema: schemas.lock,
+    ...createAuthRoute(ctx, unlockWorkOrder, [AUTH_PERMISSIONS.WORK_ORDER_LOCK])
   },
   {
     method: HTTP_METHODS.POST,

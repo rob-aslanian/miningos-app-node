@@ -4,6 +4,8 @@ const fs = require('fs')
 const path = require('path')
 const test = require('brittle')
 const AuthLib = require('../../../workers/lib/auth')
+const { capCheck } = require('../../../workers/lib/server/lib/capCheck')
+const { AUTH_PERMISSIONS } = require('../../../workers/lib/constants')
 
 const TENANT = '11111111-1111-1111-1111-111111111111'
 const msIdToken = (tid) => `h.${Buffer.from(JSON.stringify({ tid, oid: 'oid-1' })).toString('base64url')}.`
@@ -771,4 +773,35 @@ test('AuthLib - site_operator may not write alert thresholds', async (t) => {
     false,
     'threshold values are not writable'
   )
+})
+
+// Runs a request gated by work_order_lock or repair_dashboard through capCheck
+// with the roles shipped in the example config.
+test('AuthLib - work_order_lock and repair_dashboard routes admit managers only', async (t) => {
+  const { a0 } = AUTH_CONFIG
+  const gate = async ({ superadmin = false, perms = [] }, perm, write) => {
+    const authLib = new AuthLib({
+      httpc: {},
+      httpd: {},
+      userService: {},
+      auth: {
+        getTokenPerms: () => ({ superadmin, perms }),
+        conf: { superAdminPerms: a0.superAdminPerms }
+      }
+    })
+    let status = 200
+    const rep = { status: (code) => { status = code; return { send: () => {} } } }
+    await capCheck({ authLib }, { _info: { authToken: 'token' } }, rep, [perm], write)
+    return status
+  }
+
+  for (const perm of [AUTH_PERMISSIONS.WORK_ORDER_LOCK, AUTH_PERMISSIONS.REPAIR_DASHBOARD]) {
+    for (const write of [false, true]) {
+      const level = write ? 'write' : 'read'
+      t.is(await gate({ perms: a0.roles.repair_technician }, perm, write), 401, `repair_technician denied ${perm} ${level}`)
+      t.is(await gate({ perms: a0.roles.site_manager }, perm, write), 200, `site_manager passes ${perm} ${level}`)
+      t.is(await gate({ perms: a0.roles.admin }, perm, write), 200, `admin passes ${perm} ${level}`)
+      t.is(await gate({ superadmin: true }, perm, write), 200, `superadmin passes ${perm} ${level}`)
+    }
+  }
 })

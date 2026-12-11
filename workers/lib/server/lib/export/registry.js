@@ -8,6 +8,7 @@ const { forecastOverview, historicalForecast } = require('./types/forecast.expor
 const historicalMinerKpi = require('./types/historicalMinerKpi.export')
 const { invoicingHourlyHashes, invoicingDailyHashes, invoicingMonthlyHashes, invoiceBreakdown } = require('./types/invoicing.export')
 const { projectFinancialsFinancials, projectFinancialsProduction, projectFinancialsDetail } = require('./types/projectFinancials.export')
+const repairDashboard = require('./types/repairDashboard.export')
 
 const TYPES = [
   minerStats,
@@ -21,7 +22,8 @@ const TYPES = [
   invoiceBreakdown,
   projectFinancialsFinancials,
   projectFinancialsProduction,
-  projectFinancialsDetail
+  projectFinancialsDetail,
+  repairDashboard
 ]
 
 const REGISTRY = new Map(TYPES.map((entry) => [entry.type, entry]))
