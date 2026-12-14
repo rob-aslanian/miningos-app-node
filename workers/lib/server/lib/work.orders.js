@@ -6,7 +6,8 @@ const {
   WORK_ORDER_ACTION_WAIT_ATTEMPTS,
   WORK_ORDER_ACTION_WAIT_MS,
   RACK_VALIDATION_ERRORS,
-  AUTH_PERMISSIONS
+  AUTH_PERMISSIONS,
+  WORK_ORDER_REPAIR_BATCH_SUFFIX
 } = require('../../constants')
 const { flattenRpcResults } = require('../../utils')
 
@@ -82,7 +83,8 @@ async function submitWorkOrderAction (ctx, req, action, paramObj, rackId, opts =
     query: { rack: rackId },
     params: [{ rackId, ...paramObj }],
     voter: req._info.user.metadata.email,
-    authPerms
+    authPerms,
+    ...(opts.batchActionUID ? { batchActionUID: opts.batchActionUID } : {})
   }, (res, arr) => {
     if (res?.error) arr.push({ id: null, errors: [res.error] })
     else arr.push(res)
@@ -138,8 +140,16 @@ async function assertActionsExecuted (ctx, req, errCode, actionIds = null, { str
   }
 }
 
-async function updateThingConfirmed (ctx, req, thing, info, errCode) {
-  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: thing.id, info }, thing.rack, { elevateRackWrite: thing.type })
+// Batch UID of a WO's part repairs, as the ork builds it for the UI's repair
+// batches (<ts>-<batch uid>-<suffix>, batch uid = WO id). Repair History lists
+// done actions by this UID, so actions pushed one by one with the same UID
+// show as one repair, with the WO's out / replacement moves as its rows.
+function repairBatchActionUID (woId, ts = Date.now()) {
+  return `${ts}-${woId}-${WORK_ORDER_REPAIR_BATCH_SUFFIX}`
+}
+
+async function updateThingConfirmed (ctx, req, thing, info, errCode, { batchActionUID } = {}) {
+  const results = await submitWorkOrderAction(ctx, req, 'updateThing', { id: thing.id, info }, thing.rack, { elevateRackWrite: thing.type, batchActionUID })
   assertActionApplied(results, errCode)
   const ids = results.map(r => r?.id).filter(id => id !== null && id !== undefined)
   await assertActionsExecuted(ctx, req, errCode, ids, { strict: true })
@@ -170,5 +180,6 @@ module.exports = {
   assertActionApplied,
   assertActionsExecuted,
   updateThingConfirmed,
+  repairBatchActionUID,
   withWorkOrderBusy
 }
